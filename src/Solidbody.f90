@@ -1,6 +1,7 @@
 module SolidBody
     use ConstParams
     use SolidSolver
+    use VFIFEBeam, only: cross_product, vector_length
     implicit none
     private
     ! Immersed boundary method parameters
@@ -8,6 +9,7 @@ module SolidBody
     integer:: m_nFish,m_nGroup,m_ntolLBM
     real(8):: m_dtolLBM,m_IBPenaltyAlpha,m_denIn,m_uvwIn(3),m_Aref,m_Eref,m_Fref,m_Lref,m_Pref,m_Tref,m_Uref
     integer:: m_boundaryConditions(1:6)
+    integer, parameter :: BodyTypeCylinder = 2, DefaultRingPoints = 256, DefaultCapBands = 8
     integer, allocatable :: m_numX(:),m_numY(:),m_numZ(:),m_fishNum(:)
     real(8), allocatable :: m_XYZo(:,:)
     ! nFish     number of bodies
@@ -28,7 +30,10 @@ module SolidBody
         ! v_type
         ! -1 body given by surface mesh
         ! 1 plate given by line mesh
-        ! 2 rod given by line mesh
+        ! 0 rod with line markers
+        ! 2 circular surface surrounding a centreline
+        integer :: ring_points = DefaultRingPoints, cap_bands = DefaultCapBands
+        real(8) :: radius
         integer :: v_move = 0 ! 0 stationary 1 moving
         integer :: count_Interp = 0
         real(8), allocatable :: v_Exyz0(:, :) ! initial element center (x, y, z), required for type 3
@@ -42,20 +47,26 @@ module SolidBody
         !calculated using central linear and angular velocities
         integer,allocatable :: vtor(:)! of size fake_npts
         integer,allocatable :: rtov(:)! of size real_npts+1
+        integer, allocatable :: marker_node(:)
+        real(8), allocatable :: marker_radial(:,:), marker_area(:)
+        real(8), allocatable :: ring_normal(:,:), inverse_tangent_span(:)
         
     contains
         procedure :: Initialise => Initialise_
         procedure :: PlateBuild => PlateBuild_
         procedure :: RodBuild => RodBuild_
+        procedure :: CylinderBuild => CylinderBuild_
         procedure :: SurfaceBuild => SurfaceBuild_
         procedure :: UpdatePosVelArea => UpdatePosVelArea_
         procedure :: PlateUpdatePosVelArea => PlateUpdatePosVelArea_
         procedure :: RodUpdatePosVelArea => RodUpdatePosVelArea_
+        procedure :: CylinderUpdatePosVelArea => CylinderUpdatePosVelArea_
         procedure :: SurfaceBuildPosVelArea => SurfaceBuildPosVelArea_
         procedure :: SurfaceUpdatePosVel => SurfaceUpdatePosVel_
         procedure :: Write_body => Write_body_
         procedure :: PlateWrite_body => PlateWrite_body_
         procedure :: RodWrite_body => RodWrite_body_
+        procedure :: CylinderWrite_body => CylinderWrite_body_
         procedure :: SurfaceWrite_body => SurfaceWrite_body_
         procedure :: UpdateElmtInterp => UpdateElmtInterp_
         procedure :: PenaltyForce => PenaltyForce_
@@ -69,11 +80,11 @@ module SolidBody
     SUBROUTINE read_solid_files(filename)
         ! read global body parameters
         implicit none
-        character(LEN=40),intent(in):: filename
+        character(LEN=*),intent(in):: filename
         character(LEN=256):: buffer
         real(8):: alphaf,NewmarkGamma,NewmarkBeta,dampK,dampM,dtolFEM
         integer:: isKB,ntolFEM
-        integer:: iFish,ifishGroup
+        integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment
         character(LEN=40) :: t_FEmeshName,keywordstr
         integer:: t_iBodyModel,t_iBodyType,t_isMotionGiven(6)
         real(8):: t_denR,t_psR,t_EmR,t_tcR,t_KB,t_KS,t_St
@@ -81,7 +92,7 @@ module SolidBody
         real(8):: t_initXYZVel(3),t_XYZAmpl(3),t_XYZPhi(3),t_AoAo(3),t_AoAAmpl(3),t_AoAPhi(3)
         integer:: order1=0,order2=0,order3=0,lineX,lineY,lineZ
         character(LEN=40),allocatable:: FEmeshName(:)
-        integer,allocatable:: iBodyModel(:),iBodyType(:),isMotionGiven(:,:)
+        integer,allocatable:: iBodyModel(:),iBodyType(:),isMotionGiven(:,:),ring_points(:),cap_bands(:)
         real(8),allocatable:: denR(:),psR(:),EmR(:),tcR(:),KB(:),KS(:)
         real(8),allocatable:: initXYZVel(:,:),XYZAmpl(:,:),XYZPhi(:,:),freq(:),St(:)
         real(8),allocatable:: AoAo(:,:),AoAAmpl(:,:),AoAPhi(:,:)
@@ -106,9 +117,14 @@ module SolidBody
         ! set solid solver global parameters
         call Set_SolidSolver_Params(dampK,dampM,NewmarkGamma,NewmarkBeta,alphaf,dtolFEM,ntolFEM,isKB)
         allocate(FEmeshName(m_nFish),m_fishNum(m_nGroup+1),iBodyModel(m_nFish),iBodyType(m_nFish),isMotionGiven(6,m_nFish), &
+                ring_points(m_nFish),cap_bands(m_nFish), &
                 denR(m_nFish),psR(m_nFish),EmR(m_nFish),tcR(m_nFish),KB(m_nFish),KS(m_nFish),initXYZVel(3,m_nFish), & 
                 m_XYZo(3,m_nFish),m_numX(m_nGroup),m_numY(m_nGroup),m_numZ(m_nGroup),XYZAmpl(3,m_nFish),XYZPhi(3,m_nFish), &
                 freq(m_nFish),St(m_nFish),AoAo(3,m_nFish),AoAAmpl(3,m_nFish),AoAPhi(3,m_nFish))
+        KB = 0.d0
+        KS = 0.d0
+        EmR = 0.d0
+        tcR = 0.d0
         ! read fish parameters for each type
         m_fishNum(1)=1
         do ifishGroup = 1,m_nGroup
@@ -118,6 +134,15 @@ module SolidBody
             read(buffer,*)    t_FEmeshName
             call readNextData(111, buffer)
             read(buffer,*)    t_iBodyModel,t_iBodyType
+            t_ring_points = DefaultRingPoints
+            t_cap_bands = DefaultCapBands
+            if (t_iBodyType == BodyTypeCylinder) then
+                comment = index(buffer,'!')
+                if (comment > 0) buffer(comment:) = ' '
+                read(buffer,*,iostat=ios) t_iBodyModel,t_iBodyType,t_ring_points,t_cap_bands
+                if (ios > 0 .or. t_ring_points < 3 .or. t_cap_bands < 0) &
+                    error stop 'Invalid circular rod marker counts'
+            endif
             call readNextData(111, buffer)
             read(buffer,*)    t_isMotionGiven(1:3)
             call readNextData(111, buffer)
@@ -156,6 +181,8 @@ module SolidBody
                 FEmeshName(iFish) = t_FEmeshName
                 iBodyModel(iFish) = t_iBodyModel
                 iBodyType (iFish) = t_iBodyType
+                ring_points(iFish) = t_ring_points
+                cap_bands(iFish) = t_cap_bands
                 isMotionGiven(1:6,iFish)=t_isMotionGiven(1:6)
                 denR(iFish)= t_denR
                 psR(iFish) = t_psR
@@ -189,6 +216,17 @@ module SolidBody
         allocate(VBodies(m_nFish))
         do iFish = 1,m_nFish
             VBodies(iFish)%v_type = iBodyType(iFish)
+            if (iBodyModel(iFish) == BodyModelVFIFE .and. iBodyType(iFish) /= BodyTypeCylinder) &
+                error stop 'VFIFE requires the circular rod body type (2)'
+            if (iBodyType(iFish) == BodyTypeCylinder) then
+                if (iBodyModel(iFish) /= BodyModelVFIFE .and. iBodyModel(iFish) /= 1) &
+                    error stop 'Circular rod supports the VFIFE (3) and fixed rigid (1) models'
+                if (isKB /= 0 .or. any(initXYZVel(:,iFish) /= 0.d0) .or. any(XYZAmpl(:,iFish) /= 0.d0) .or. &
+                    any(AoAAmpl(:,iFish) /= 0.d0)) error stop 'Circular rod requires isKB=0 and a stationary root'
+                VBodies(iFish)%rbm%circular_section = .true.
+                VBodies(iFish)%ring_points = ring_points(iFish)
+                VBodies(iFish)%cap_bands = cap_bands(iFish)
+            endif
             if (iBodyType(iFish).eq.-1) then
                 call SurfacetoBeam_write(FEmeshName(iFish))
             endif
@@ -268,8 +306,10 @@ module SolidBody
         flow%Mu =  flow%nu*flow%denIn
     END SUBROUTINE
 
-    subroutine allocate_solid_memory(Asfac,Lchod,Lspan,AR)
+    subroutine allocate_solid_memory(Asfac,Lchod,Lspan,AR,LrefType,Lref)
         real(8),intent(out):: Asfac,Lchod,Lspan,AR
+        integer,intent(in) :: LrefType
+        real(8),intent(in) :: Lref
         real(8) :: nAsfac(m_nFish),nLchod(m_nFish)
         integer :: iFish,maxN
         write(*,'(A)') '========================================================='
@@ -281,6 +321,12 @@ module SolidBody
                 VBodies(iFish)%v_move = 1
             endif
             call VBodies(iFish)%rbm%Allocate_solid(nAsfac(iFish),nLchod(iFish))
+            if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                if (LrefType == 0 .or. Lref <= 0.d0 .or. VBodies(iFish)%rbm%tcR <= 0.d0) &
+                    error stop 'Circular rod requires a prescribed Lref and a positive D/Lref'
+                VBodies(iFish)%radius = 0.5d0*VBodies(iFish)%rbm%tcR*Lref
+                nAsfac(iFish) = 2.d0*VBodies(iFish)%radius*nLchod(iFish)
+            endif
             write(*,*)'read FEMeshFile ',iFish,'end,',' isMoving: ',VBodies(iFish)%v_move
         enddo
         write(*,'(A)') '========================================================='
@@ -349,6 +395,8 @@ module SolidBody
             call this%PlateBuild()
         elseif (this%v_type .eq. 0) then
             call this%RodBuild()
+        elseif (this%v_type == BodyTypeCylinder) then
+            call this%CylinderBuild()
         elseif (this%v_type .eq. -1) then
             call this%SurfaceBuild()
         else
@@ -415,6 +463,8 @@ module SolidBody
         integer,intent(in):: fid
         integer:: iFish
         do iFish = 1,m_nFish
+            if (VBodies(iFish)%v_type /= BodyTypeCylinder) cycle
+            write(fid) iFish, VBodies(iFish)%ring_points, VBodies(iFish)%cap_bands
             call VBodies(iFish)%rbm%write_solid_temp(fid)
         enddo
     end subroutine
@@ -425,9 +475,15 @@ module SolidBody
     subroutine Read_solid_cont(fid)
         implicit none
         integer,intent(in):: fid
-        integer:: iFish
+        integer:: iFish, saved_body, rings, bands, ios
         do iFish = 1,m_nFish
+            if (VBodies(iFish)%v_type /= BodyTypeCylinder) cycle
+            read(fid,iostat=ios) saved_body, rings, bands
+            if (ios /= 0) error stop 'Circular rod restart requires a checkpoint containing its solid state'
+            if (saved_body /= iFish .or. rings /= VBodies(iFish)%ring_points .or. bands /= VBodies(iFish)%cap_bands) &
+                error stop 'Circular rod checkpoint requires the same body order and marker discretisation'
             call VBodies(iFish)%rbm%read_solid_temp(fid)
+            call VBodies(iFish)%CylinderUpdatePosVelArea()
         enddo
     end subroutine
 
@@ -472,6 +528,13 @@ module SolidBody
             write(111,'(A,A    )')'---------------------------------------------------------------------------'
             call VBodies(iFish)%rbm%write_solid_params(111)
             call VBodies(iFish)%rbm%write_solid_materials(111)
+            if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                write(111,'(A,3(I0,1X))') 'Cylinder markers (side, cap, total) = ', &
+                    VBodies(iFish)%rbm%nND*VBodies(iFish)%ring_points, 4*VBodies(iFish)%cap_bands**2, VBodies(iFish)%v_nelmts
+                write(111,'(A,ES18.10)') 'Cylinder diameter = ', 2.d0*VBodies(iFish)%radius
+                if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) &
+                    write(111,'(A,ES18.10)') 'VFIFE maximum structural substep = ', VBodies(iFish)%rbm%vfife%max_step
+            endif
         enddo
         write(111,'(A      )')'===================================================================='
         close(111)
@@ -541,19 +604,19 @@ module SolidBody
         enddo
     end subroutine
 
-    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,uuu,force)
+    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
         implicit none
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
-        real(8),intent(out)::force(zDim,yDim,xDim,1:3)
+        real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         integer :: i,iFish
         do i = 1,bodies(0)
             iFish = bodies(i)
             call VBodies(iFish)%UpdatePosVelArea()
         enddo
-        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,uuu,force)
+        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
     end subroutine
 
     subroutine PlateUpdatePosVelArea_(this)
@@ -614,6 +677,94 @@ module SolidBody
             this%v_Ea(i) = area
         enddo
     endsubroutine RodUpdatePosVelArea_
+
+    subroutine CylinderUpdatePosVelArea_(this)
+        class(VirtualBody), intent(inout) :: this
+        real(8) :: width(this%rbm%nND), normal_rate(3,this%rbm%nND), length, offset(3), penalty
+        real(8) :: axis(3), normal(3), axis_rate(3), radial(3), radial_rate(3), omega(3), inv_scale, projection, rate
+        integer :: i, node, side_points, left, right
+
+        width = 0.d0
+        do node = 1, this%rbm%nND-1
+            length = vector_length(this%rbm%xyzful(node+1,1:3)-this%rbm%xyzful(node,1:3))
+            width(node:node+1) = width(node:node+1) + 0.5d0*length
+        enddo
+        this%ring_normal(:,1) = this%rbm%triad_nn(:,1,1)
+        this%inverse_tangent_span(1) = 0.d0
+        normal_rate(:,1) = 0.d0
+        do node = 2, this%rbm%nND
+            left = node-1
+            right = min(node+1,this%rbm%nND)
+            offset = this%rbm%xyzful(right,1:3)-this%rbm%xyzful(left,1:3)
+            length = vector_length(offset)
+            if (length <= tiny(1.d0)) error stop 'Cannot define a collapsed cylinder centreline tangent'
+            normal = offset/length
+            this%ring_normal(:,node) = normal
+            this%inverse_tangent_span(node) = 1.d0/length
+            if (dot_product(this%rbm%triad_nn(:,1,node),normal) < -0.99d0) &
+                error stop 'Circular rod centreline tangent is opposed to the beam director'
+            offset = (this%rbm%velful(right,1:3)-this%rbm%velful(left,1:3))/length
+            normal_rate(:,node) = offset-normal*dot_product(normal,offset)
+        enddo
+        side_points = this%rbm%nND*this%ring_points
+        penalty = -2.d0*m_IBPenaltyAlpha*m_denIn
+        !$OMP PARALLEL DO PRIVATE(node,offset,axis,normal,axis_rate,radial,radial_rate,omega,inv_scale,projection,rate) SCHEDULE(STATIC)
+        do i = 1, this%v_nelmts
+            node = this%marker_node(i)
+            radial = matmul(this%rbm%triad_nn(:,2:3,node),this%marker_radial(:,i))
+            omega = this%rbm%velful(node,4:6)
+            radial_rate = cross_product(omega,radial)
+            offset = radial
+            if (node > 1) then
+                ! Minimum rotation from the material director to the centreline tangent.
+                ! Differentiate the same map for the no-slip velocity.
+                axis = this%rbm%triad_nn(:,1,node)
+                axis_rate = cross_product(omega,axis)
+                normal = this%ring_normal(:,node)
+                inv_scale = 1.d0/(1.d0+dot_product(axis,normal))
+                projection = dot_product(radial,normal)*inv_scale
+                offset = radial-projection*(axis+normal)
+                rate = (dot_product(radial_rate-projection*axis_rate,normal) + &
+                    dot_product(radial-projection*axis,normal_rate(:,node)))*inv_scale
+                radial_rate = radial_rate-rate*(axis+normal)-projection*(axis_rate+normal_rate(:,node))
+            endif
+            this%v_Exyz(:,i) = this%rbm%xyzful(node,1:3) + offset
+            this%v_Evel(:,i) = this%rbm%velful(node,1:3) + radial_rate
+            this%v_Ea(i) = penalty*this%marker_area(i)
+            if (i <= side_points) this%v_Ea(i) = this%v_Ea(i)*width(node)
+        enddo
+        !$OMP END PARALLEL DO
+    end subroutine CylinderUpdatePosVelArea_
+
+    subroutine DistributeCylinderLoad(this,marker,force)
+        class(VirtualBody), intent(inout) :: this
+        integer, intent(in) :: marker
+        real(8), intent(in) :: force(3)
+        real(8) :: normal(3), axis(3), radial(3), projection, factor, radial_load(3), tangent_load(3), correction(3)
+        integer :: node, left, right
+
+        node = this%marker_node(marker)
+        this%rbm%extful(node,1:3) = this%rbm%extful(node,1:3) + force
+        radial = matmul(this%rbm%triad_nn(:,2:3,node),this%marker_radial(:,marker))
+        if (node == 1) then
+            this%rbm%extful(node,4:6) = this%rbm%extful(node,4:6) + cross_product(radial,force)
+        else
+            ! Transpose of the differentiated marker map, including its dependence on the neighbouring nodes.
+            axis = this%rbm%triad_nn(:,1,node)
+            normal = this%ring_normal(:,node)
+            factor = 1.d0/(1.d0+dot_product(axis,normal))
+            projection = dot_product(radial,normal)*factor
+            factor = dot_product(force,axis+normal)*factor
+            radial_load = force-factor*normal
+            tangent_load = -projection*force-factor*(radial-projection*axis)
+            this%rbm%extful(node,4:6) = this%rbm%extful(node,4:6) + cross_product(radial-projection*axis,radial_load)
+            correction = (tangent_load-dot_product(tangent_load,normal)*normal)*this%inverse_tangent_span(node)
+            left = node-1
+            right = min(node+1,this%rbm%nND)
+            this%rbm%extful(left,1:3) = this%rbm%extful(left,1:3) - correction
+            this%rbm%extful(right,1:3) = this%rbm%extful(right,1:3) + correction
+        endif
+    end subroutine DistributeCylinderLoad
 
     subroutine SurfaceBuildPosVelArea_(this,Surfacetmpnpts,Surfacetmpnelmts,Surfacetmpxyz,Surfacetmpele)
         !   compute displacement, velocity, area at surface element center
@@ -700,6 +851,8 @@ module SolidBody
             call this%PlateUpdatePosVelArea()
         elseif (this%v_type .eq. 0 .and. (this%v_move .eq. 1 .or. this%rbm%iBodyModel .eq. 2)) then
             call this%RodUpdatePosVelArea()
+        elseif (this%v_type == BodyTypeCylinder .and. this%rbm%iBodyModel == BodyModelVFIFE) then
+            call this%CylinderUpdatePosVelArea()
         elseif (this%v_type .eq. -1 .and. (this%v_move .eq. 1 .or. this%rbm%iBodyModel .eq. 2)) then
             call this%SurfaceUpdatePosVel()
         else
@@ -728,18 +881,25 @@ module SolidBody
         rtov_ = this%rtov(x)
     ENDFUNCTION rtov_
 
-    subroutine UpdateElmtInterp_(this,dh,xmin,ymin,zmin,xDim,yDim,zDim)
+    subroutine UpdateElmtInterp_(this,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions)
         use omp_lib
         IMPLICIT NONE
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dh,xmin,ymin,zmin
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
         real(8):: rx(-1:2),ry(-1:2),rz(-1:2)
-        real(8)::x0,y0,z0,detx,dety,detz,invdh
+        real(8)::x0,y0,z0,detx,dety,detz,invdh, lower(3), upper(3)
         integer::i0,j0,k0,iEL,x,y,z,i,j,k
         !==================================================================================================
         invdh = 1.D0/dh
+        if (this%v_type == BodyTypeCylinder) then
+            lower = [xmin,ymin,zmin]
+            upper = lower + dh*dble([xDim-1,yDim-1,zDim-1])
+            if (any(minval(this%v_Exyz,dim=2) < lower-1.d-8*dh) .or. &
+                any(maxval(this%v_Exyz,dim=2) > upper+1.d-8*dh)) &
+                error stop 'A circular rod marker has left its carrier block'
+        endif
         i0 = floor((this%v_Exyz(1,1) - xmin) * invdh)
         x0 = xmin + dble(i0) * dh
         i0 = i0 + 1
@@ -755,9 +915,9 @@ module SolidBody
             call minloc_fast(this%v_Exyz(1,iEL), x0, i0, invdh, i, detx)
             call minloc_fast(this%v_Exyz(2,iEL), y0, j0, invdh, j, dety)
             call minloc_fast(this%v_Exyz(3,iEL), z0, k0, invdh, k, detz)
-            call trimedindex(i, xDim, ix, m_boundaryConditions(1:2))
-            call trimedindex(j, yDim, jy, m_boundaryConditions(3:4))
-            call trimedindex(k, zDim, kz, m_boundaryConditions(5:6))
+            call trimedindex(i, xDim, ix, boundaryConditions(1:2))
+            call trimedindex(j, yDim, jy, boundaryConditions(3:4))
+            call trimedindex(k, zDim, kz, boundaryConditions(5:6))
             this%v_Ei(1:4,iEL) = ix
             this%v_Ei(5:8,iEL) = jy
             this%v_Ei(9:12,iEL) = kz
@@ -819,6 +979,7 @@ module SolidBody
                         ix_(k_) = 1
                     else
                         write(*,*) 'index out of xmin bound', ix_(k_)
+                        if (this%v_type == BodyTypeCylinder) error stop 'Cylinder IBM stencil crosses the carrier boundary'
                         stop
                     endif
                 else if(ix_(k_)>xDim_) then
@@ -830,6 +991,7 @@ module SolidBody
                         ix_(k_) = xDim_
                     else
                         write(*,*) 'index out of xmax bound', ix_(k_)
+                        if (this%v_type == BodyTypeCylinder) error stop 'Cylinder IBM stencil crosses the carrier boundary'
                         stop
                     endif
                 endif
@@ -837,24 +999,28 @@ module SolidBody
         END SUBROUTINE trimedindex
     end subroutine UpdateElmtInterp_
 
-    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,uuu,force)
+    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
         ! calculate elements interaction force using IB method
         IMPLICIT NONE
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
-        real(8),intent(out)::force(zDim,yDim,xDim,1:3)
+        real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !================================
-        integer:: iFish, i
+        integer:: iFish, i, marker
         integer:: iterLBM
         real(8):: dmaxLBM,dsum
-        real(8)::tol,ntol
+        real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip
         ! update virtual body shape and velocity
         do i = 1, bodies(0)
             iFish = bodies(i)
-            if (VBodies(iFish)%v_move .eq. 1 .or. VBodies(iFish)%rbm%iBodyModel .eq. 2 .or. VBodies(iFish)%count_Interp .eq. 0 ) then
-                call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim)
+            if (VBodies(iFish)%v_move == 1 .or. VBodies(iFish)%rbm%iBodyModel >= 2 .or. VBodies(iFish)%count_Interp == 0) then
+                if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions)
+                else
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,m_boundaryConditions)
+                endif
                 VBodies(iFish)%count_Interp = 1
             endif
             VBodies(iFish)%v_Eforce = 0.0d0
@@ -863,6 +1029,7 @@ module SolidBody
             ! calculate interaction force using immersed-boundary method
             iterLBM=0
             dmaxLBM=1d10
+            initial_slip = 0.d0
             do  while( iterLBM<m_ntolLBM .and. dmaxLBM>m_dtolLBM)
                 dmaxLBM = 0.d0
                 dsum=0.0d0
@@ -874,6 +1041,7 @@ module SolidBody
                 enddo
                 dmaxLBM=dmaxLBM/(dsum * m_Uref)
                 iterLBM=iterLBM+1
+                if (iterLBM == 1) initial_slip = dmaxLBM
             enddo
         endif
         ! update body load and fluid force
@@ -885,6 +1053,20 @@ module SolidBody
         do i = 1, bodies(0)
             iFish = bodies(i)
             call VBodies(iFish)%FluidVolumeForce(dh,xDim,yDim,zDim,force)
+            if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                final_slip = 0.d0
+                max_slip = 0.d0
+                !$OMP PARALLEL DO PRIVATE(slip) REDUCTION(+:final_slip) REDUCTION(MAX:max_slip)
+                do marker = 1, VBodies(iFish)%v_nelmts
+                    slip = sum(abs(marker_slip(VBodies(iFish),marker,uuu)))/m_Uref
+                    final_slip = final_slip + slip
+                    max_slip = max(max_slip,slip)
+                enddo
+                !$OMP END PARALLEL DO
+                write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
+                    ', block initial / body final mean / body final max slip:',initial_slip, &
+                    final_slip/dble(VBodies(iFish)%v_nelmts),max_slip
+            endif
         enddo
     END SUBROUTINE
 
@@ -894,7 +1076,7 @@ module SolidBody
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dh
         integer,intent(in):: xDim,yDim,zDim
-        real(8),intent(out)::force(zDim,yDim,xDim,1:3)
+        real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !==================================================================================================
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
         real(8):: rx(-1:2),ry(-1:2),rz(-1:2),forcetemp(1:3)
@@ -912,11 +1094,14 @@ module SolidBody
             ry = this%v_Ew(5:8,iEL)
             rz = this%v_Ew(9:12,iEL)
             forceElemTemp = this%v_Eforce(1:3,iEL)
-            ! update beam load, momentum is not included
-            i1=this%rbm%ele(this%vtor_f(iEL),1)
-            i2=this%rbm%ele(this%vtor_f(iEL),2)
-            this%rbm%extful(i1,1:3) = this%rbm%extful(i1,1:3) + 0.5d0 * forceElemTemp
-            this%rbm%extful(i2,1:3) = this%rbm%extful(i2,1:3) + 0.5d0 * forceElemTemp
+            if (this%v_type == BodyTypeCylinder) then
+                call DistributeCylinderLoad(this,iEL,forceElemTemp)
+            else
+                i1=this%rbm%ele(this%vtor_f(iEL),1)
+                i2=this%rbm%ele(this%vtor_f(iEL),2)
+                this%rbm%extful(i1,1:3) = this%rbm%extful(i1,1:3) + 0.5d0 * forceElemTemp
+                this%rbm%extful(i2,1:3) = this%rbm%extful(i2,1:3) + 0.5d0 * forceElemTemp
+            endif
             forceElemTemp(1:3) = forceElemTemp(1:3) * invh3
             do x=-1,2
                 do y=-1,2
@@ -929,6 +1114,30 @@ module SolidBody
             enddo
         enddo
     END SUBROUTINE FluidVolumeForce_
+
+    pure function marker_slip(this,iEL,uuu) result(slip)
+        class(VirtualBody), intent(in) :: this
+        integer, intent(in) :: iEL
+        real(8), intent(in) :: uuu(:,:,:,:)
+        real(8) :: slip(3), rx(-1:2), ry(-1:2), rz(-1:2)
+        integer :: ix(-1:2), jy(-1:2), kz(-1:2), x, y, z
+
+        ix = this%v_Ei(1:4,iEL)
+        jy = this%v_Ei(5:8,iEL)
+        kz = this%v_Ei(9:12,iEL)
+        rx = this%v_Ew(1:4,iEL)
+        ry = this%v_Ew(5:8,iEL)
+        rz = this%v_Ew(9:12,iEL)
+        slip = 0.d0
+        do x = -1, 2
+            do y = -1, 2
+                do z = -1, 2
+                    slip = slip + uuu(kz(z),jy(y),ix(x),:)*rx(x)*ry(y)*rz(z)
+                enddo
+            enddo
+        enddo
+        slip = this%v_Evel(:,iEL)-slip
+    end function marker_slip
 
     SUBROUTINE PenaltyForce_(this,dt,dh,xDim,yDim,zDim,tolerance,ntolsum,uuu)
         USE, INTRINSIC :: IEEE_ARITHMETIC
@@ -949,23 +1158,9 @@ module SolidBody
         tolerance = 0.d0
         ntolsum = dble(this%v_nelmts)
         ! compute the velocity of IB nodes at element center
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(iEL,x,y,z,rx,ry,rz,ix,jy,kz,velElemIB,forceTemp) reduction(+:tolerance)
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp) reduction(+:tolerance)
         do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL)
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            velElemIB(1:3)=0.0d0
-            do x=-1,2
-                do y=-1,2
-                    do z=-1,2
-                        velElemIB(1:3)=velElemIB(1:3)+uuu(kz(z),jy(y),ix(x),1:3)*rx(x)*ry(y)*rz(z)
-                    enddo
-                enddo
-            enddo
-            velElemIB = this%v_Evel(1:3,iEL)-velElemIB(1:3)
+            velElemIB = marker_slip(this,iEL,uuu)
             forceTemp(1:3) = velElemIB(1:3)*this%v_Ea(iEL)
             !if ((.not. IEEE_IS_FINITE(forceTemp(1))) .or. (.not. IEEE_IS_FINITE(forceTemp(2))) .or. (.not. IEEE_IS_FINITE(forceTemp(3)))) then
             !    write(*, *) 'Nan found in forceElemTemp', forceTemp
@@ -979,6 +1174,7 @@ module SolidBody
         !$OMP END PARALLEL DO
         if (.not. IEEE_IS_FINITE(tolerance)) then
             write(*, *) 'Nan found in PenaltyForce'
+            if (this%v_type == BodyTypeCylinder) error stop 'Nonfinite cylinder IBM slip'
             stop
         endif
 
@@ -1035,6 +1231,50 @@ module SolidBody
         allocate(this%v_Evel(3,this%v_nelmts), this%v_Ei(12,this%v_nelmts), this%v_Ew(12,this%v_nelmts))
         call this%RodUpdatePosVelArea()
     end subroutine RodBuild_
+
+    subroutine CylinderBuild_(this)
+        class(VirtualBody), intent(inout) :: this
+        integer :: node, j, marker, band, ring_count
+        integer(8) :: marker_count
+        real(8) :: angle, r, radius_fraction, area
+
+        if (2.d0*dble(this%cap_bands) > sqrt(dble(huge(this%v_nelmts)))) error stop 'Too many cylinder cap markers'
+        marker_count = int(this%rbm%nND,8)*this%ring_points + 4_8*int(this%cap_bands,8)**2
+        if (marker_count > int(huge(this%v_nelmts),8)) error stop 'Too many cylinder markers'
+        this%v_nelmts = int(marker_count)
+        allocate(this%marker_node(this%v_nelmts),this%marker_radial(2,this%v_nelmts),this%marker_area(this%v_nelmts))
+        allocate(this%ring_normal(3,this%rbm%nND),this%inverse_tangent_span(this%rbm%nND))
+        allocate(this%v_Exyz(3,this%v_nelmts),this%v_Ea(this%v_nelmts),this%v_Eforce(3,this%v_nelmts))
+        allocate(this%v_Evel(3,this%v_nelmts),this%v_Ei(12,this%v_nelmts),this%v_Ew(12,this%v_nelmts))
+        marker = 0
+        do node = 1, this%rbm%nND
+            do j = 0, this%ring_points-1
+                marker = marker + 1
+                angle = 2.d0*pi*dble(j)/dble(this%ring_points)
+                this%marker_node(marker) = node
+                this%marker_radial(:,marker) = this%radius*[cos(angle),sin(angle)]
+                this%marker_area(marker) = 2.d0*pi*this%radius/dble(this%ring_points)
+            enddo
+        enddo
+        ! Closed free end: equal-area sectors in concentric annuli. No cap at the wall-mounted root.
+        if (this%cap_bands > 0) then
+            area = pi*this%radius**2/dble(4*this%cap_bands**2)
+            do band = 1, this%cap_bands
+                radius_fraction = sqrt(0.5d0*(dble(band-1)**2+dble(band)**2))/dble(this%cap_bands)
+                r = this%radius*radius_fraction
+                ring_count = 4*(2*band-1)
+                do j = 0, ring_count-1
+                    marker = marker + 1
+                    angle = 2.d0*pi*(dble(j)+0.5d0)/dble(ring_count)
+                    this%marker_node(marker) = this%rbm%nND
+                    this%marker_radial(:,marker) = r*[cos(angle),sin(angle)]
+                    this%marker_area(marker) = area
+                enddo
+            enddo
+        endif
+        this%v_Eforce = 0.d0
+        call this%CylinderUpdatePosVelArea()
+    end subroutine CylinderBuild_
 
     subroutine SurfaceBuild_(this)
         implicit none
@@ -1144,6 +1384,8 @@ module SolidBody
             call this%PlateWrite_body(iFish,idfile)
         elseif (this%v_type .eq. 0) then
             call this%RodWrite_body(iFish,idfile)
+        elseif (this%v_type == BodyTypeCylinder) then
+            call this%CylinderWrite_body(iFish,idfile)
         elseif (this%v_type .eq. -1) then
             call this%SurfaceWrite_body(iFish,time,idfile)
         else
@@ -1197,6 +1439,37 @@ module SolidBody
             write(idfile, *) i1,i2
         enddo
     end subroutine RodWrite_body_
+
+    subroutine CylinderWrite_body_(this,iFish,idfile)
+        class(VirtualBody), intent(inout) :: this
+        integer, intent(in) :: iFish, idfile
+        integer :: ring, j, i, next, start, n, side_points
+        character(len=3) :: id
+
+        call this%CylinderUpdatePosVelArea()
+        write(id,'(I3.3)') iFish
+        n = this%ring_points
+        side_points = this%rbm%nND*n
+        write(idfile,'(A,I0,A,I0,A)') 'ZONE T="cylinder'//id//'_side", N=',side_points, &
+            ', E=',this%rbm%nEL*n, ', DATAPACKING=POINT, ZONETYPE=FEQUADRILATERAL'
+        do i = 1, side_points
+            write(idfile,'(3ES24.15)') this%v_Exyz(:,i)/m_Lref
+        enddo
+        do ring = 1, this%rbm%nEL
+            start = (ring-1)*n
+            do j = 1, n
+                i = start+j
+                next = start+mod(j,n)+1
+                write(idfile,'(4(I0,1X))') i,next,next+n,i+n
+            enddo
+        enddo
+        if (this%cap_bands > 0) then
+            write(idfile,'(A,I0,A)') 'ZONE T="cylinder'//id//'_cap_markers", I=',this%v_nelmts-side_points,', DATAPACKING=POINT'
+            do i = side_points+1, this%v_nelmts
+                write(idfile,'(3ES24.15)') this%v_Exyz(:,i)/m_Lref
+            enddo
+        endif
+    end subroutine CylinderWrite_body_
 
     subroutine SurfaceWrite_body_(this,iFish,time,idfile)
         ! to do: generate a temporary mesh

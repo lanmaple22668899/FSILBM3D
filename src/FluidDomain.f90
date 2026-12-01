@@ -121,6 +121,7 @@ module FluidDomain
 
     ! Check whether the calculation is continued
     SUBROUTINE check_is_continue(step,time,isContinue)
+        use SolidBody, only: Read_solid_cont
         implicit none
         integer,intent(out):: step
         real(8),intent(out):: time
@@ -143,6 +144,7 @@ module FluidDomain
             do iblock = 1,nblocks
                 call LBMblks_tmp(iblock)%read_continue(idfile)
             enddo
+            call Read_solid_cont(idfile)
             close(idfile)
             ! sort the blocks according to dh
             do iblock = 1,nblocks
@@ -261,6 +263,7 @@ module FluidDomain
     END SUBROUTINE
 
     SUBROUTINE write_continue_blocks(step,time)
+        use SolidBody, only: Write_solid_cont
         implicit none
         real(8):: time
         integer:: step,i,iblock
@@ -276,6 +279,7 @@ module FluidDomain
         do iblock = 1,m_nblocks
             call LBMblks(iblock)%write_continue(idfile)
         enddo
+        call Write_solid_cont(idfile)
         close(idfile)
     END SUBROUTINE
 
@@ -1992,7 +1996,11 @@ module FluidDomain
         implicit none
         integer:: iFish, iBlock
         do iFish=1,m_nFish
-            call find_carrier_fluidblock(VBodies(iFish)%v_Exyz(1:3,1), VBodies(iFish)%v_carrierFluidId)
+            if (VBodies(iFish)%rbm%circular_section) then
+                call find_cylinder_carrier(VBodies(iFish)%v_Exyz, VBodies(iFish)%v_carrierFluidId)
+            else
+                call find_carrier_fluidblock(VBodies(iFish)%v_Exyz(1:3,1), VBodies(iFish)%v_carrierFluidId)
+            endif
         enddo
         do iBlock=1,m_nblocks
             if(.not.allocated(LBMblks(iBlock)%carriedBodies)) then
@@ -2007,4 +2015,36 @@ module FluidDomain
             enddo
         enddo
     end subroutine
+
+    subroutine find_cylinder_carrier(markers, carrier)
+        real(8), intent(in) :: markers(:,:)
+        integer, intent(out) :: carrier
+        real(8) :: low(3), high(3), grid_low(3), grid_high(3), dh, best
+        integer :: i, axis
+
+        low = minval(markers,dim=2)
+        high = maxval(markers,dim=2)
+        carrier = -1
+        best = huge(1.d0)
+        do i = 1, m_nblocks
+            dh = LBMblks(i)%dh
+            if (dh >= best) cycle
+            grid_low = [LBMblks(i)%xmin, LBMblks(i)%ymin, LBMblks(i)%zmin]
+            grid_high = [LBMblks(i)%xmax, LBMblks(i)%ymax, LBMblks(i)%zmax]
+            do axis = 1, 3
+                if (.not. supports_boundary_stencil(LBMblks(i)%BndConds(2*axis-1))) grid_low(axis) = grid_low(axis)+dh
+                if (.not. supports_boundary_stencil(LBMblks(i)%BndConds(2*axis))) grid_high(axis) = grid_high(axis)-2.d0*dh
+            enddo
+            if (all(grid_low <= low) .and. all(high <= grid_high)) then
+                best = dh
+                carrier = i
+            endif
+        enddo
+        if (carrier < 0) error stop 'No fluid block contains the circular rod and its IBM stencils'
+    end subroutine find_cylinder_carrier
+
+    pure logical function supports_boundary_stencil(boundary)
+        integer, intent(in) :: boundary
+        supports_boundary_stencil = any(boundary == [BCPeriodic, BCSymmetric, BCstationary_Wall, BCstationary_Wall_halfway])
+    end function supports_boundary_stencil
 end module FluidDomain

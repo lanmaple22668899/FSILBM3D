@@ -1,0 +1,60 @@
+# Local IBM-VFIFE smoke case, with D=1 and L=10.
+Parallel
+4
+EndParallel
+FlowCondition
+0 1                              ! fresh start, automatic VFIFE refinement of each solid step
+0.002499 0.00125                 ! twenty fluid steps, checkpoint every ten
+0 0.0025
+1 0.000625 0.000125              ! flow, body and monitoring outputs
+20 1                             ! Re_L, fluid density
+0.02 0 0
+0 0 0 0
+0 0 0
+0 0 0
+1 10                             ! prescribed Lref=L
+0 500                            ! Tref=Lref/Uref
+0 0.02                           ! Uref=abs(inlet x velocity)
+12 1e-3                          ! IBM iteration cap, slip tolerance
+1
+ENDFlowCondition
+FluidBlocks
+1
+1 1 0 0
+97 65 193
+0.0625 -2 -2 0                   ! D/16, x=[-2,4], y=[-2,2], z=[0,12]
+101 103 302 302 201 302           ! inlet, outlet, slip sides, no-slip bed, slip top
+0 0 0 0 0 0 0 0 0 0
+ENDFluidBlocks
+SolidBody
+0.03 1                          ! IBM relaxation, legacy FEM parameter
+0.5 0.25
+0 0                             ! dampK, mass damping (1/time)
+1e-7 30
+1 1 0                           ! one body, one group, direct material ratios
+1 1 1 1
+cilia.dat
+3 2                             ! VFIFE, circular IBM (default 256 points/ring and 8 cap bands)
+1 1 1
+1 1 1
+1.2 0.3                         ! rho_s/rho_f, Poisson ratio
+20000 0.1                       ! E/(rho_f Uref^2), D/Lref
+0 0
+0 0 0                           ! root on the lower wall
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+ENDSolidBody
+ProbingFluid
+1 1
+1 0 5
+ProbingSolid
+3
+1
+81
+161
+ENDProbing

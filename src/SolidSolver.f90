@@ -1,4 +1,5 @@
 module SolidSolver
+    use VFIFEBeam, only: CircularBeam, vector_length, rotation_vector
     implicit none
     private
     integer, parameter:: m_idat=12
@@ -7,9 +8,12 @@ module SolidSolver
     integer:: m_ntolFEM,m_iKB
     real(8):: m_g(3)
     public :: BeamSolver,Set_SolidSolver_Params
+    integer, parameter, public :: BodyModelVFIFE = 3
     type :: BeamSolver
         character (LEN=40):: FEmeshName
         integer:: iBodyModel
+        logical :: circular_section = .false.
+        type(CircularBeam) :: vfife
         real(8), allocatable :: r_Lspan(:)
         real(8), allocatable :: r_Rspan(:)
         integer, allocatable :: r_Nspan(:)
@@ -94,7 +98,7 @@ module SolidSolver
         implicit none
         class(BeamSolver), intent(inout) :: this
         real(8), intent(out):: nAsfac,nLchod
-        integer:: iND
+        integer:: iND, i
         real(8):: lentemp
 
     !   !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -147,6 +151,16 @@ module SolidSolver
         do    iND=1,this%nND
             if(this%jBC(iND,1)==1) this%jBC(iND,1:6)=this%isMotionGiven(1:6)
         enddo
+        if (this%circular_section) then
+            if (this%nND < 2 .or. this%nEL /= this%nND-1 .or. any(this%ele(:,4) /= 2)) &
+                error stop 'Circular rod requires a Frame3D chain'
+            do i = 1, this%nEL
+                if (any(this%ele(i,1:2) /= [i,i+1])) error stop 'Number circular rod elements from the root to the tip'
+            enddo
+            if (any(this%jBC(1,:) /= 1) .or. any(this%jBC(2:,:) /= 0)) &
+                error stop 'Circular rod requires six fixed root DOFs and free remaining nodes'
+            nLchod = vector_length(this%xyzful00(this%nND,1:3)-this%xyzful00(1,1:3))
+        endif
     END SUBROUTINE Allocate_solid_
 
     SUBROUTINE Initialise_(this,time,g)
@@ -197,7 +211,20 @@ module SolidSolver
         this%dspful(1:this%nND,1:6)=0.0
         this%accful(1:this%nND,1:6)=0.0
 
-        if(this%ele(1,4).eq.2)then
+        if (this%circular_section) then
+            call this%vfife%initialise(this%xyzful0, matmul(this%TTT0,this%r_dirc(1,:)), &
+                2.d0*sqrt(this%prop(1,3)/m_pi), this%prop(1,1), this%prop(1,2), this%prop(1,4), this%triad_nn, this%mssful)
+            this%mss = reshape(transpose(this%mssful),[this%nEQ])
+            this%extful = 0.d0
+            this%triad_ee = 0.d0
+            this%triad_e0 = 0.d0
+            this%triad_n1 = 0.d0
+            this%triad_n2 = 0.d0
+            this%triad_n3 = 0.d0
+            do iND = 1, this%nND
+                this%grav(iND,:) = this%mssful(iND,:)*[g,0.d0,0.d0,0.d0]
+            enddo
+        elseif(this%ele(1,4).eq.2)then
             CALL formmass_D(this%ele(1:this%nEL,1:5),this%xyzful0(1:this%nND,1),this%xyzful0(1:this%nND,2),this%xyzful0(1:this%nND,3), &
                             this%prop(1:this%nEL,1:10),this%mss(1:this%nND*6),this%nND,this%nEL,this%nEQ,m_alphaf)
 
@@ -225,7 +252,7 @@ module SolidSolver
     real(8),intent(inout):: uMax
     real(8),intent(out):: nLthck
     integer:: i,i1,j1,k1,nt
-    real(8):: len
+    real(8):: len, area, inertia
 
     this%St = Lref * this%Freq / Uref
     ! angle to radian
@@ -236,6 +263,24 @@ module SolidSolver
     uMax=maxval([uMax, maxval(dabs(uuuIn(1:3))),2.0*m_pi*MAXVAL(dabs(this%xyzAmpl(1:3)))*this%Freq, &
             2.0*m_pi*MAXVAL(dabs(this%AoAAmpl(1:3))*[maxval(dabs(this%xyzful00(:,2))), &
             maxval(dabs(this%xyzful00(:,1))),maxval(dabs(this%xyzful00(:,3)))])*this%Freq])
+    if (this%circular_section) then
+        if (m_iKB /= 0 .or. min(this%denR,this%EmR,this%tcR,denIn,Uref,Lref) <= 0.d0 .or. &
+            this%psR <= -1.d0 .or. this%psR >= 0.5d0 .or. m_dampM < 0.d0) &
+            error stop 'Circular rod requires isKB=0, positive material and reference scales, -1<nu<0.5 and dampM>=0'
+        nLthck = this%tcR*Lref
+        area = m_pi*nLthck**2/4.d0
+        inertia = m_pi*nLthck**4/64.d0
+        this%prop(:,1) = this%EmR*denIn*Uref**2
+        this%prop(:,2) = this%prop(:,1)/(2.d0*(1.d0+this%psR))
+        this%prop(:,3) = area
+        this%prop(:,4) = this%denR*denIn
+        this%prop(:,5) = 0.d0
+        this%prop(:,6) = 2.d0*inertia
+        this%prop(:,7:8) = inertia
+        this%KB = this%EmR*inertia/Lref**4
+        this%KS = this%EmR*area/Lref**2
+        return
+    endif
     !calculate material parameters
     if(m_iKB==0)then
         do i = 1, this%nEL
@@ -340,6 +385,7 @@ module SolidSolver
     IMPLICIT NONE
     class(BeamSolver), intent(inout) :: this
     integer,intent(in) :: fid
+        if (this%circular_section) write(fid) 'CIRCULAR-VFIFE-1', this%iBodyModel, this%nND
         write(fid) this%xyzful0,this%xyzful,this%dspful,this%velful,this%accful,this%extful,this%mss,this%mssful,this%grav
         write(fid) this%triad_nn,this%triad_ee,this%triad_e0
         write(fid) this%triad_n1,this%triad_n2,this%triad_n3
@@ -353,6 +399,14 @@ module SolidSolver
     IMPLICIT NONE
     class(BeamSolver), intent(inout) :: this
     integer,intent(in) :: fid
+    character(len=16) :: signature
+    integer :: model, nodes, ios
+        if (this%circular_section) then
+            read(fid,iostat=ios) signature, model, nodes
+            if (ios /= 0) error stop 'Cannot read the circular rod checkpoint header'
+            if (signature /= 'CIRCULAR-VFIFE-1' .or. model /= this%iBodyModel .or. nodes /= this%nND) &
+                error stop 'Circular rod checkpoint requires the same model and node count'
+        endif
         read(fid) this%xyzful0,this%xyzful,this%dspful,this%velful,this%accful,this%extful,this%mss,this%mssful,this%grav
         read(fid) this%triad_nn,this%triad_ee,this%triad_e0
         read(fid) this%triad_n1,this%triad_n2,this%triad_n3
@@ -387,7 +441,11 @@ module SolidSolver
         write(111,'(A,A,A  )')'------------------------------- iMT = ',IDstr,' ------------------------------'
         write(fid,'(A,E20.10 )')'E    =',this%prop(iMT,1)
         write(fid,'(A,E20.10 )')'G    =',this%prop(iMT,2)
-        write(fid,'(A,E20.10 )')'h    =',this%prop(iMT,3)
+        if (this%circular_section) then
+            write(fid,'(A,E20.10 )')'A    =',this%prop(iMT,3)
+        else
+            write(fid,'(A,E20.10 )')'h    =',this%prop(iMT,3)
+        endif
         write(fid,'(A,E20.10 )')'rho  =',this%prop(iMT,4)
         write(fid,'(A,E20.10 )')'gamma=',this%prop(iMT,5)
         write(fid,'(A,E20.10 )')'Ip   =',this%prop(iMT,6)
@@ -404,7 +462,8 @@ module SolidSolver
         integer:: idfile=100
         real(8):: strainEnergy(this%nEL,2)
         real(8):: Ptot,Pax,Pay,Paz
-        real(8):: Etot,Ev,Ep,Es,Eb
+        real(8):: Etot,Ev,Ep,Es,Eb, internal(this%nND,6), vfife_energy(2), omega_local(3)
+        integer :: i
         
         ! write begin information
         open(idfile,file='./DatInfo/Group'//trim(groupNum)//'_firstNode.dat',position='append')
@@ -432,20 +491,37 @@ module SolidSolver
         Pax=sum(this%extful(1:this%nND,1)*this%velful(1:this%nND,1))/Pref
         Pay=sum(this%extful(1:this%nND,2)*this%velful(1:this%nND,2))/Pref
         Paz=sum(this%extful(1:this%nND,3)*this%velful(1:this%nND,3))/Pref
+        if (this%circular_section) then
+            Pax = Pax + sum(this%extful(:,4)*this%velful(:,4))/Pref
+            Pay = Pay + sum(this%extful(:,5)*this%velful(:,5))/Pref
+            Paz = Paz + sum(this%extful(:,6)*this%velful(:,6))/Pref
+        endif
         Ptot=Pax+Pay+Paz
         open(idfile,file='./DatInfo/Group'//trim(groupNum)//'_power.dat',position='append')
         write(idfile,'(7E20.10)')XYZo(1)/Lref,XYZo(2)/Lref,XYZo(3)/Lref,Ptot,Pax,Pay,Paz
         close(idfile)
 
-        call strain_energy_D(strainEnergy(1:this%nEL,1:2),this%xyzful0(1:this%nND,1),this%xyzful0(1:this%nND,2),this%xyzful0(1:this%nND,3), &
+        if (this%circular_section) then
+            call this%vfife%internal_loads(this%xyzful,this%triad_nn,internal,vfife_energy)
+            Es = vfife_energy(1)/Eref
+            Eb = vfife_energy(2)/Eref
+            Ev = 0.5d0*sum(this%mssful(:,1:3)*this%velful(:,1:3)**2)
+            do i = 1, this%nND
+                omega_local = matmul(transpose(this%triad_nn(:,:,i)),this%velful(i,4:6))
+                Ev = Ev + 0.5d0*sum(this%mssful(i,4:6)*omega_local**2)
+            enddo
+            Ev = Ev/Eref
+        else
+            call strain_energy_D(strainEnergy(1:this%nEL,1:2),this%xyzful0(1:this%nND,1),this%xyzful0(1:this%nND,2),this%xyzful0(1:this%nND,3), &
                                 this%xyzful(1:this%nND,1), this%xyzful(1:this%nND,2), this%xyzful(1:this%nND,3),this%ele(1:this%nEL,1:5), this%prop(1:this%nEL,1:10), &
                                 this%triad_n1(1:3,1:3,1:this%nEL),this%triad_n2(1:3,1:3,1:this%nEL), &
                                 this%triad_ee(1:3,1:3,1:this%nEL), &
                                 this%nND,this%nEL)
-        Es=sum(strainEnergy(1:this%nEL,1))/Eref
-        Eb=sum(strainEnergy(1:this%nEL,2))/Eref
+            Es=sum(strainEnergy(1:this%nEL,1))/Eref
+            Eb=sum(strainEnergy(1:this%nEL,2))/Eref
+            Ev=0.5*sum(this%mssful(1:this%nND,1:6)*this%velful(1:this%nND,1:6)*this%velful(1:this%nND,1:6))/Eref
+        endif
         Ep=Es+Eb
-        Ev=0.5*sum(this%mssful(1:this%nND,1:6)*this%velful(1:this%nND,1:6)*this%velful(1:this%nND,1:6))/Eref
         Etot=Ev+Ep
         ! write energy title
         open(idfile,file='./DatInfo/Group'//trim(groupNum)//'_energy.dat',position='append')
@@ -603,6 +679,18 @@ module SolidSolver
         class(BeamSolver), intent(inout) :: this
         integer:: iFish,iND,isubstep
         real(8):: deltat,subdeltat,time
+        if (this%circular_section) then
+            if (this%iBodyModel == BodyModelVFIFE) then
+                this%lodful = this%extful + this%grav + this%repful
+                call this%vfife%advance(subdeltat,m_dampM,this%lodful,this%mssful, &
+                    this%xyzful,this%triad_nn,this%velful,this%accful)
+                do iND = 2, this%nND
+                    this%xyzful(iND,4:6) = rotation_vector(matmul(this%triad_nn(:,:,iND),transpose(this%triad_nn(:,:,1))))
+                enddo
+                this%dspful = this%xyzful-this%xyzful0
+            endif
+            return
+        endif
         !!$OMP PARALLEL DO SCHEDULE(DYNAMIC) PRIVATE(iND)
             if(this%iBodyModel.eq.1)then     ! rigid body
                 !======================================================

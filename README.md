@@ -4,6 +4,7 @@
 
   * [Installation](#installation)
   * [Run solver](#run-solver)
+  * [Circular VFIFE cantilever](#circular-vfife-cantilever)
   * [Input file description](#input-file-description)
   * [Simulation control parameters](#simulation-control-parameters)
   * [Output file description](#Output-file-description)
@@ -39,6 +40,31 @@ to
 ```
 CMP = gcc# intel,gcc
 ```
+
+## Circular VFIFE cantilever
+
+Set the body model/type line in `SolidBody` to `3 2` for a flexible circular rod. Use `1 2` for a fixed rigid cylinder with the same IBM surface. The original `2 0` flexible centreline rod and `1 0` fixed centreline rod remain available. The circular options require a straight `Frame3D` chain ordered from the fully clamped root to the free tip. Specify `Lref` explicitly, set `isKB=0`, and enter `rho_s/rho_f`, Poisson's ratio, `E/(rho_f Uref²)` and `D/Lref` in the existing material lines. The root has zero prescribed translation and rotation rates and amplitudes. A static initial orientation is supported.
+
+- **Centreline.** The elastic Fortran beam follows the VFIFE point equations with virtual rigid-motion removal at each element. It uses a circular Euler–Bernoulli section, lumped nodal mass and rotary inertia, and explicit integration with automatic structural substeps. `dampM` is the mass-proportional damping rate. `dampK` and the Newmark settings apply to the legacy FEM solver.
+- **Fluid surface.** One ring of IBM markers is attached to each structural node. Each ring is normal to the current centreline tangent and inherits the beam's twist. The clamped root ring uses the prescribed root director. The differentiated marker motion and its transpose transfer velocity, force and moment between grids. A body stays on one Eulerian carrier block. Allow room for the four-point IBM kernel and expected deflection when setting block boundaries.
+- **Marker counts.** `3 2` defaults to 256 points per ring and 8 annular bands on the free-end cap. `3 2 256 0` omits the cap. The fourth entry specifies the number of annular bands, with four times its square in equal-area cap markers. The wall-mounted root has no cap. `DatBodySpan` writes the cylindrical side surface and the cap markers. `check.dat` records their counts and the structural timestep limit. The run log prints the IBM iteration count and the residual mean and maximum slip after the correction.
+
+The [example inputs](examples/circular_vfife/) use 160 beam elements, 161 rings, 41,216 side markers and 256 free-end cap markers at `L/D=10`. Chen and Li describe the side discretization and show the tip cap in Fig. 4(c). The cap rule, carrier grid and LBM penalty coupling are specific to this implementation. The 20-step example exercises both solvers at `Re_D=2`. Its IBM residual exceeds the input tolerance. Each carrier step holds the IBM loads fixed during structural substeps. Stronger IBM correction at the same density ratio can destabilize this explicit coupling. With GNU Fortran on Linux or WSL, build and run the example from a fresh directory.
+
+```sh
+make CMP=gcc -j
+make CMP=gcc test-vfife
+repo="$PWD"
+run=$(mktemp -d "$repo/build-circular-vfife.XXXXXX")
+cp "$repo"/examples/circular_vfife/*.dat "$run/"
+cd "$run"
+mkdir DatBodySpan DatInfo DatBody DatFlow DatContinue
+"$repo/FSILBM3D" > run.log
+```
+
+To resume, copy the desired `DatContinue/continue<time>` checkpoint to `DatContinue/continue` and set `isConCmpt=1`. Circular-rod snapshots include the nodal positions, orientations and velocities. Resume with the same body order, mesh, material parameters and marker discretization.
+
+The 3D beam workflow uses [openVFIFE](https://gitee.com/ginkgoltd/openvfife) as an algorithm reference. The surface discretization follows [Chen and Li (2025), §§2.3–2.4](https://doi.org/10.1017/jfm.2025.10199).
 
 ## Run solver
 
@@ -298,13 +324,15 @@ $PBS_WDIR/$PBS_ENAME
   12. *iBodyModel(iFish)* : Choose for the body models
 
       + 1: rigid body
-      + 2: flexible body
+      + 2: flexible body with the original FEM solver
+      + 3: flexible circular rod with VFIFE
 
   13. *iBodyType(iFish)* : Type of virtual object
 
       + -1: surface mesh object (need gmsh file, .msh is written in "version 2 ASCII")
       +  0: rod (.dat)
       +  1: plate (.dat)
+      +  2: circular rod surface generated from a `Frame3D` centreline (.dat)
 
   14. *isMotionGiven* : Degrees of freedom in six directions
 

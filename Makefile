@@ -13,7 +13,7 @@ ifeq ($(BUILD),debug)
 FFLAGS = -cpp -g -O0
 FFLAGS += -ffpe-trap=invalid,zero -fbacktrace -Wall -Wextra -pedantic -Warray-bounds -fbacktrace  -fbounds-check
 endif
-FFLAGS += -Wconversion -Wconversion-extra -ffree-form -ffree-line-length-none -fopenmp -fimplicit-none -finit-real=zero -std=f2003 #-fdefault-real-4 -fdefault-double-8
+FFLAGS += -Wconversion -Wconversion-extra -ffree-form -ffree-line-length-none -fopenmp -fimplicit-none -finit-real=zero -std=f2008 #-fdefault-real-4 -fdefault-double-8
 endif
 CC = cc
 CPP = c++
@@ -22,10 +22,11 @@ SRCDIR = ./src
 
 ### List of files for the main code
 OBJDECOMP = $(SRCDECOMP:%.f90=%.o)
-SRC = $(SRCDIR)/ConstParams.f90 $(SRCDIR)/FlowCondition.f90 $(SRCDIR)/SolidSolver.f90 $(SRCDIR)/Solidbody.f90 $(SRCDIR)/FluidDomain.f90 $(SRCDIR)/LBMBlockComm.f90 $(SRCDIR)/Util.f90 $(SRCDIR)/main.f90
+SRC = $(SRCDIR)/ConstParams.f90 $(SRCDIR)/FlowCondition.f90 $(SRCDIR)/VFIFEBeam.f90 $(SRCDIR)/SolidSolver.f90 $(SRCDIR)/Solidbody.f90 $(SRCDIR)/FluidDomain.f90 $(SRCDIR)/LBMBlockComm.f90 $(SRCDIR)/Util.f90 $(SRCDIR)/main.f90
 CSRC = $(SRCDIR)/forkthread.c
 CPPSRC = $(SRCDIR)/velocitymap.cpp
 OBJ = $(SRC:%.f90=%.o)
+COREOBJ = $(filter-out $(SRCDIR)/main.o,$(OBJ))
 COBJ = $(CSRC:%.c=%.o)
 CPPOBJ = $(CPPSRC:%.cpp=%.o)
 
@@ -39,10 +40,25 @@ LINKOPT := $(FFLAGS)
 
 all: FSILBM3D
 
+.PHONY: test-vfife
+test-vfife: $(COREOBJ) $(COBJ)
+	mkdir -p build-tests
+	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
+	$(FC) $(FFLAGS) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(COBJ)
+	./build-tests/test_vfife_beam
+	cd examples/circular_vfife && OMP_NUM_THREADS=2 ../../build-tests/test_cylinder_ibm
+
 FSILBM3D : $(OBJ) $(COBJ) #$(CPPOBJ)
 	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(COBJ)
 #$(CPPOBJ)  -lstdc++
 
+$(SRCDIR)/FlowCondition.o: $(SRCDIR)/ConstParams.o
+$(SRCDIR)/SolidSolver.o: $(SRCDIR)/VFIFEBeam.o
+$(SRCDIR)/Solidbody.o: $(SRCDIR)/ConstParams.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/FlowCondition.o
+$(SRCDIR)/FluidDomain.o: $(SRCDIR)/Solidbody.o
+$(SRCDIR)/LBMBlockComm.o: $(SRCDIR)/FluidDomain.o
+$(SRCDIR)/Util.o: $(SRCDIR)/LBMBlockComm.o
+$(SRCDIR)/main.o: $(SRCDIR)/Util.o
 
 $(OBJ):$(SRCDIR)%.o : $(SRCDIR)%.f90
 	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<

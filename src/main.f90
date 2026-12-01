@@ -31,7 +31,7 @@ PROGRAM main
     call omp_set_num_threads(flow%npsize)
     !==================================================================================================
     ! Allocate the memory for simulation
-    call allocate_solid_memory(flow%Asfac,flow%Lchod,flow%Lspan,flow%AR)
+    call allocate_solid_memory(flow%Asfac,flow%Lchod,flow%Lspan,flow%AR,flow%LrefType,flow%Lref)
     call allocate_fuild_memory_blocks(flow%npsize)
     !==================================================================================================
     ! Calculate all the reference values
