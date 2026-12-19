@@ -16,6 +16,7 @@ module FluidDomain
         integer :: BndConds(1:6),periodic_bc(3)
         real(8) :: params(1:10),tau,Omega,Omega2 ! single time, two time relaxation
         real(8) :: M_COLLID(0:lbmDim,0:lbmDim),M_FORCE(0:lbmDim,0:lbmDim) ! multiple time relaxation
+        real(8) :: M_MRT(0:lbmDim,0:lbmDim),M_MRTI(0:lbmDim,0:lbmDim),S_MRT(0:lbmDim)
         integer, allocatable :: OMPpartition(:),OMPparindex(:),OMPeid(:)
         real(8), allocatable :: OMPedge(:,:,:)
         real(8), allocatable :: fIn(:,:,:,:),uuu(:,:,:,:),force(:,:,:,:),den(:,:,:),uuu_ave(:,:,:,:)
@@ -437,7 +438,7 @@ module FluidDomain
         call calculate_SRT_params()
         if(this%iCollidModel.eq.2) then
             call calculate_TRT_params(this%params(1))
-        elseif(this%iCollidModel.eq.3) then
+        elseif(this%iCollidModel.eq.3 .or. this%iCollidModel.eq.16) then
             call calculate_MRT_params()
         endif
         ! initialize flow information
@@ -518,6 +519,9 @@ module FluidDomain
                 S_D(i,i)=1.0d0
             ENDDO
             this%M_FORCE=S_D-0.5*this%M_COLLID
+            this%M_MRT  = M_MRT
+            this%M_MRTI = M_MRTI
+            this%S_MRT  = S
         END SUBROUTINE calculate_MRT_params
 
         SUBROUTINE initialise_flow()
@@ -1207,10 +1211,16 @@ module FluidDomain
     SUBROUTINE collision_(this)
         implicit none
         class(LBMBlock), intent(inout) :: this
-        real(8):: uSqr,uxyz(0:lbmDim),fEq(0:lbmDim),Flb(0:lbmDim),dt3,omega,f_1
+        real(8):: uSqr,uxyz(0:lbmDim),fEq(0:lbmDim),Flb(0:lbmDim),dt3,omega,f_1,csmag_const
+        real(8):: Sv(0:lbmDim),mneq(0:lbmDim),mF(0:lbmDim)
         integer:: x,y,z
         dt3 = 3.d0*this%dh
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fEq,Flb,omega)
+        if (this%params(1) > 0.d0) then
+            csmag_const = 2.0d0 * this%params(1) * this%params(1) * dsqrt(2.d0) * 9.d0
+        else
+            csmag_const = CsmagConst
+        endif
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fEq,Flb,omega,Sv,mneq,mF)
         do    x = 1, this%xDim
         do    y = 1, this%yDim
         do    z = 1, this%zDim
@@ -1251,6 +1261,14 @@ module FluidDomain
                 ! WALE SRT collision
                 call WALE(-fEq(0:lbmDim),this%den(z,y,x),x,y,z,omega)
                 this%fIn(z,y,x,0:lbmDim) = this%fIn(z,y,x,0:lbmDim) + omega*fEq(0:lbmDim) + (1.d0-0.5d0*omega)*Flb(0:lbmDim)
+            elseif(this%iCollidModel==16)then
+                ! MRT collision with Smagorinsky LES (shear moments only)
+                call smag(-fEq(0:lbmDim),this%den(z,y,x),x,y,z,omega)
+                Sv(0:lbmDim) = this%S_MRT(0:lbmDim)
+                Sv([9,11,13,14,15]) = omega
+                mneq(0:lbmDim) = MATMUL(this%M_MRT, fEq(0:lbmDim))
+                mF(0:lbmDim)   = MATMUL(this%M_MRT, Flb(0:lbmDim))
+                this%fIn(z,y,x,0:lbmDim) = this%fIn(z,y,x,0:lbmDim) + MATMUL(this%M_MRTI, Sv*mneq + (1.d0-0.5d0*Sv)*mF)
             elseif(this%iCollidModel==15)then
                 ! Vremann SRT collision
                 call vrem(x,y,z,omega)
@@ -1274,7 +1292,7 @@ module FluidDomain
             Q13 = fneq(11)-fneq(12)-fneq(13)+fneq(14)
             Q23 = fneq(15)-fneq(16)-fneq(17)+fneq(18)
             Q = Q11*Q11 + Q22*Q22 + Q33*Q33 + 2.d0*(Q12*Q12 + Q13*Q13 + Q23*Q23)
-            tau_t = dsqrt(this%tau*this%tau + CsmagConst*dsqrt(Q)/rho)
+            tau_t = dsqrt(this%tau*this%tau + csmag_const*dsqrt(max(Q,0.d0))/max(rho,1.d-6))
             this%tau_all(z0,y0,x0) = 0.5d0 * (this%tau+tau_t)
             omega0 = 2.0d0 / (this%tau+tau_t)
         END SUBROUTINE

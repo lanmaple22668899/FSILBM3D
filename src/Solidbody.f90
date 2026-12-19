@@ -17,8 +17,8 @@ module SolidBody
     ! dtolIBM   tolerance for IB force calculation
     ! Pbeta     coefficient in penalty force calculation
     public :: VBodies,read_solid_files,allocate_solid_memory,Initialise_solid_bodies,Write_solid_v_bodies,FSInteraction_force, &
-              Calculate_Solid_params,Solver,Write_solid_cont,Read_solid_cont,write_solid_field,Write_solid_Check, write_solid_Information, &
-              calculate_reference_params,set_solidbody_parameters
+              SyncSubstepImpedanceForce,Calculate_Solid_params,Solver,Write_solid_cont,Read_solid_cont,write_solid_field, &
+              Write_solid_Check, write_solid_Information,calculate_reference_params,set_solidbody_parameters
     type :: VirtualBody
         type(BeamSolver):: rbm
         ! vitural body in which fluid ID
@@ -50,6 +50,8 @@ module SolidBody
         integer, allocatable :: marker_node(:)
         real(8), allocatable :: marker_radial(:,:), marker_area(:)
         real(8), allocatable :: ring_normal(:,:), inverse_tangent_span(:)
+        real(8) :: last_imp_coeff = 0.d0
+        real(8), allocatable :: step_width(:)
         
     contains
         procedure :: Initialise => Initialise_
@@ -71,6 +73,8 @@ module SolidBody
         procedure :: UpdateElmtInterp => UpdateElmtInterp_
         procedure :: PenaltyForce => PenaltyForce_
         procedure :: FluidVolumeForce => FluidVolumeForce_
+        procedure :: PrepareSubstepImpedance => PrepareSubstepImpedance_
+        procedure :: ApplySubstepImpedanceSync => ApplySubstepImpedanceSync_
         procedure :: vtor_f => vtor_
     end type VirtualBody
     type(VirtualBody), allocatable :: VBodies(:)
@@ -1066,6 +1070,7 @@ module SolidBody
                 write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
                     ', block initial / body final mean / body final max slip:',initial_slip, &
                     final_slip/dble(VBodies(iFish)%v_nelmts),max_slip
+                if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) call VBodies(iFish)%PrepareSubstepImpedance(iterLBM)
             endif
         enddo
     END SUBROUTINE
@@ -1243,7 +1248,7 @@ module SolidBody
         if (marker_count > int(huge(this%v_nelmts),8)) error stop 'Too many cylinder markers'
         this%v_nelmts = int(marker_count)
         allocate(this%marker_node(this%v_nelmts),this%marker_radial(2,this%v_nelmts),this%marker_area(this%v_nelmts))
-        allocate(this%ring_normal(3,this%rbm%nND),this%inverse_tangent_span(this%rbm%nND))
+        allocate(this%ring_normal(3,this%rbm%nND),this%inverse_tangent_span(this%rbm%nND),this%step_width(this%rbm%nND))
         allocate(this%v_Exyz(3,this%v_nelmts),this%v_Ea(this%v_nelmts),this%v_Eforce(3,this%v_nelmts))
         allocate(this%v_Evel(3,this%v_nelmts),this%v_Ei(12,this%v_nelmts),this%v_Ew(12,this%v_nelmts))
         marker = 0
@@ -1275,6 +1280,154 @@ module SolidBody
         this%v_Eforce = 0.d0
         call this%CylinderUpdatePosVelArea()
     end subroutine CylinderBuild_
+
+    subroutine PrepareSubstepImpedance_(this,iterLBM)
+        class(VirtualBody), intent(inout) :: this
+        integer, intent(in) :: iterLBM
+        real(8), parameter :: g0 = 0.375d0
+        real(8) :: c_imp, coeff, area_cap, rf2, length
+        real(8) :: a0(this%rbm%nND), s2(this%rbm%nND)
+        integer :: n, node, band
+
+        if (this%rbm%iBodyModel /= BodyModelVFIFE .or. iterLBM <= 0 .or. m_IBPenaltyAlpha <= 0.d0) then
+            this%rbm%substep_imp%active = .false.
+            this%last_imp_coeff = 0.d0
+            return
+        endif
+        c_imp = (1.d0 - (1.d0 - min(m_IBPenaltyAlpha*g0, 1.d0))**iterLBM) / g0
+        coeff = 2.d0 * c_imp * m_denIn
+        n = this%rbm%nND
+        this%step_width = 0.d0
+        do node = 1, n - 1
+            length = vector_length(this%rbm%xyzful(node+1,1:3) - this%rbm%xyzful(node,1:3))
+            this%step_width(node:node+1) = this%step_width(node:node+1) + 0.5d0*length
+        enddo
+        if (.not. allocated(this%rbm%substep_imp%c_a0)) then
+            allocate(this%rbm%substep_imp%c_a0(n), this%rbm%substep_imp%c_s2(n), &
+                this%rbm%substep_imp%ring_normal(3,n), this%rbm%substep_imp%inv_span(n), &
+                this%rbm%substep_imp%frame0(3,3,n), this%rbm%substep_imp%vel0(n,6), &
+                this%rbm%substep_imp%vel_accum(n,6), this%rbm%substep_imp%load_accum(n,6))
+        endif
+        do node = 1, n
+            a0(node) = 2.d0*pi*this%radius*this%step_width(node)
+            s2(node) = 0.5d0*(this%radius**2)*a0(node)
+        enddo
+        if (this%cap_bands > 0) then
+            a0(n) = a0(n) + pi*this%radius**2
+            area_cap = pi*this%radius**2 / dble(4*this%cap_bands**2)
+            do band = 1, this%cap_bands
+                rf2 = 0.5d0*(dble(band-1)**2 + dble(band)**2) / dble(this%cap_bands**2)
+                s2(n) = s2(n) + 0.5d0*(this%radius**2)*rf2 * dble(4*(2*band-1)) * area_cap
+            enddo
+        endif
+        this%rbm%substep_imp%c_a0 = coeff * a0
+        this%rbm%substep_imp%c_s2 = coeff * s2
+        this%rbm%substep_imp%ring_normal = this%ring_normal
+        this%rbm%substep_imp%inv_span = this%inverse_tangent_span
+        this%rbm%substep_imp%frame0 = this%rbm%triad_nn
+        this%rbm%substep_imp%vel0 = this%rbm%velful
+        this%rbm%substep_imp%vel_accum = 0.d0
+        this%rbm%substep_imp%load_accum = 0.d0
+        this%rbm%substep_imp%time_accum = 0.d0
+        this%rbm%substep_imp%active = .true.
+        this%last_imp_coeff = coeff
+    end subroutine PrepareSubstepImpedance_
+
+    subroutine SyncSubstepImpedanceForce(bodies,dt,dh,xDim,yDim,zDim,uuu,force)
+        implicit none
+        integer,intent(in):: bodies(0:m_nFish),xDim,yDim,zDim
+        real(8),intent(in):: dt,dh
+        real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
+        integer:: i,iFish
+        do i = 1, bodies(0)
+            iFish = bodies(i)
+            if (VBodies(iFish)%v_type == BodyTypeCylinder .and. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
+                call VBodies(iFish)%ApplySubstepImpedanceSync(dt,dh,xDim,yDim,zDim,uuu,force)
+            endif
+        enddo
+    end subroutine SyncSubstepImpedanceForce
+
+    subroutine ApplySubstepImpedanceSync_(this,dt,dh,xDim,yDim,zDim,uuu,force)
+        implicit none
+        class(VirtualBody), intent(inout) :: this
+        real(8),intent(in):: dt,dh
+        integer,intent(in):: xDim,yDim,zDim
+        real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
+        real(8) :: vel_mean(this%rbm%nND,6), load_mean(this%rbm%nND,6), dv(this%rbm%nND,6)
+        real(8) :: dnr(3,this%rbm%nND), df_marker(3,this%v_nelmts)
+        real(8) :: voff(3), nrm(3), axis(3), radial(3), omega(3), axis_rate(3), radial_rate(3), dv_m(3)
+        real(8) :: inv_scale, projection, rate, dA, invh3_u, invh3_f, w
+        real(8) :: rx(-1:2), ry(-1:2), rz(-1:2)
+        integer :: ix(-1:2), jy(-1:2), kz(-1:2)
+        integer :: n, node, left, right, side_points, iEL, x, y, z
+
+        if ((.not. this%rbm%substep_imp%active) .or. this%rbm%substep_imp%time_accum <= 0.d0) then
+            this%rbm%substep_imp%active = .false.
+            return
+        endif
+        n = this%rbm%nND
+        vel_mean = this%rbm%substep_imp%vel_accum / this%rbm%substep_imp%time_accum
+        load_mean = this%rbm%substep_imp%load_accum / this%rbm%substep_imp%time_accum
+        this%rbm%extful = this%rbm%extful + load_mean
+        dv = vel_mean - this%rbm%substep_imp%vel0
+        dv(1,:) = 0.d0
+        dnr = 0.d0
+        do node = 2, n
+            left = node - 1
+            right = min(node + 1, n)
+            nrm = this%rbm%substep_imp%ring_normal(:,node)
+            voff = (dv(right,1:3) - dv(left,1:3)) * this%rbm%substep_imp%inv_span(node)
+            dnr(:,node) = voff - nrm * dot_product(nrm, voff)
+        enddo
+        side_points = n * this%ring_points
+        !$OMP PARALLEL DO PRIVATE(node,radial,omega,radial_rate,axis,axis_rate,nrm,inv_scale,projection,rate,dv_m,dA) SCHEDULE(STATIC)
+        do iEL = 1, this%v_nelmts
+            node = this%marker_node(iEL)
+            if (node == 1) then
+                df_marker(:,iEL) = 0.d0
+                cycle
+            endif
+            radial = matmul(this%rbm%substep_imp%frame0(:,2:3,node), this%marker_radial(:,iEL))
+            omega = dv(node,4:6)
+            radial_rate = cross_product(omega, radial)
+            axis = this%rbm%substep_imp%frame0(:,1,node)
+            axis_rate = cross_product(omega, axis)
+            nrm = this%rbm%substep_imp%ring_normal(:,node)
+            inv_scale = 1.d0 / (1.d0 + dot_product(axis, nrm))
+            projection = dot_product(radial, nrm) * inv_scale
+            rate = (dot_product(radial_rate - projection*axis_rate, nrm) + &
+                dot_product(radial - projection*axis, dnr(:,node))) * inv_scale
+            radial_rate = radial_rate - rate*(axis + nrm) - projection*(axis_rate + dnr(:,node))
+            dv_m = dv(node,1:3) + radial_rate
+            dA = this%marker_area(iEL)
+            if (iEL <= side_points) dA = dA * this%step_width(node)
+            df_marker(:,iEL) = -this%last_imp_coeff * dA * dv_m
+            this%v_Eforce(:,iEL) = this%v_Eforce(:,iEL) + df_marker(:,iEL)
+        enddo
+        !$OMP END PARALLEL DO
+        invh3_u = 0.5d0 * dt * (1.d0/dh)**3 / m_denIn
+        invh3_f = (1.d0/dh)**3
+        do iEL = 1, this%v_nelmts
+            if (this%marker_node(iEL) == 1) cycle
+            ix = this%v_Ei(1:4,iEL)
+            jy = this%v_Ei(5:8,iEL)
+            kz = this%v_Ei(9:12,iEL)
+            rx = this%v_Ew(1:4,iEL)
+            ry = this%v_Ew(5:8,iEL)
+            rz = this%v_Ew(9:12,iEL)
+            do x = -1, 2
+                do y = -1, 2
+                    do z = -1, 2
+                        w = rx(x)*ry(y)*rz(z)
+                        uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_u)*w
+                        force(kz(z),jy(y),ix(x),1:3) = force(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_f)*w
+                    enddo
+                enddo
+            enddo
+        enddo
+        this%rbm%substep_imp%active = .false.
+        this%rbm%substep_imp%time_accum = 0.d0
+    end subroutine ApplySubstepImpedanceSync_
 
     subroutine SurfaceBuild_(this)
         implicit none

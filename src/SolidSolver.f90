@@ -1,5 +1,5 @@
 module SolidSolver
-    use VFIFEBeam, only: CircularBeam, vector_length, rotation_vector
+    use VFIFEBeam, only: CircularBeam, SubstepImpedance, vector_length, rotation_vector, orthonormalise_frame
     implicit none
     private
     integer, parameter:: m_idat=12
@@ -14,6 +14,7 @@ module SolidSolver
         integer:: iBodyModel
         logical :: circular_section = .false.
         type(CircularBeam) :: vfife
+        type(SubstepImpedance) :: substep_imp
         real(8), allocatable :: r_Lspan(:)
         real(8), allocatable :: r_Rspan(:)
         integer, allocatable :: r_Nspan(:)
@@ -400,7 +401,7 @@ module SolidSolver
     class(BeamSolver), intent(inout) :: this
     integer,intent(in) :: fid
     character(len=16) :: signature
-    integer :: model, nodes, ios
+    integer :: model, nodes, ios, i
         if (this%circular_section) then
             read(fid,iostat=ios) signature, model, nodes
             if (ios /= 0) error stop 'Cannot read the circular rod checkpoint header'
@@ -410,6 +411,11 @@ module SolidSolver
         read(fid) this%xyzful0,this%xyzful,this%dspful,this%velful,this%accful,this%extful,this%mss,this%mssful,this%grav
         read(fid) this%triad_nn,this%triad_ee,this%triad_e0
         read(fid) this%triad_n1,this%triad_n2,this%triad_n3
+        if (this%circular_section) then
+            do i = 1, this%nND
+                call orthonormalise_frame(this%triad_nn(:,:,i))
+            enddo
+        endif
     ENDSUBROUTINE
 
     SUBROUTINE write_solid_params_(this,fid)
@@ -683,7 +689,7 @@ module SolidSolver
             if (this%iBodyModel == BodyModelVFIFE) then
                 this%lodful = this%extful + this%grav + this%repful
                 call this%vfife%advance(subdeltat,m_dampM,this%lodful,this%mssful, &
-                    this%xyzful,this%triad_nn,this%velful,this%accful)
+                    this%xyzful,this%triad_nn,this%velful,this%accful,m_dampK,this%substep_imp)
                 do iND = 2, this%nND
                     this%xyzful(iND,4:6) = rotation_vector(matmul(this%triad_nn(:,:,iND),transpose(this%triad_nn(:,:,1))))
                 enddo

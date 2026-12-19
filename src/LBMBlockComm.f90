@@ -306,6 +306,7 @@ module LBMBlockComm
                     LBMblks(s)%blktime = LBMblks(s)%blktime + dble(n_timeStep) * LBMblks(s)%dh
                     call tree_collision_streaming_IBM_FEM(s,time_collision,time_streaming,time_IBM,time_FEM)
                     call interpolation_father_to_son(blockTree(treenode)%comm(i),n_timeStep)
+                    call set_boundary_conditions_block(s)
                 enddo
                 call deliver_son_to_father(blockTree(treenode)%comm(i))
             enddo
@@ -313,7 +314,7 @@ module LBMBlockComm
     endsubroutine tree_collision_streaming_IBM_FEM
 
     subroutine IBM_FEM(carrierFluidId,time_IBM,time_FEM,time)
-        use SolidBody, only: Solver,FSInteraction_force
+        use SolidBody, only: Solver,FSInteraction_force,SyncSubstepImpedanceForce
         use FlowCondition, only: flow
         implicit none
         real(8):: time,dt_solid,time_IBM,time_FEM,time_begine2,time_end2
@@ -329,6 +330,9 @@ module LBMBlockComm
         do isubstep=1,flow%numsubstep
             call Solver(LBMblks(carrierFluidId)%carriedBodies,time,isubstep,LBMblks(carrierFluidId)%dh,dt_solid)
         enddo !do isubstep=1,numsubstep
+        call SyncSubstepImpedanceForce(LBMblks(carrierFluidId)%carriedBodies,LBMblks(carrierFluidId)%dh,LBMblks(carrierFluidId)%dh, &
+            LBMblks(carrierFluidId)%xDim,LBMblks(carrierFluidId)%yDim,LBMblks(carrierFluidId)%zDim, &
+            LBMblks(carrierFluidId)%uuu,LBMblks(carrierFluidId)%force)
         call get_now_time(time_end2)
         time_FEM = time_FEM + (time_end2 - time_begine2)
     endsubroutine
