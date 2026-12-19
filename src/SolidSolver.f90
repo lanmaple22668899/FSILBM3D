@@ -2416,4 +2416,113 @@ module SolidSolver
 !
     return
     end subroutine bakCOL_D
+
+    subroutine cptArea(areaElem,nND,nEL,ele,xyzful)
+    implicit none
+    integer:: nND,nEL,ele(nEL,5)
+    real(8):: areaElem(nEL),xyzful(nND,6)
+    integer:: i,j,k,nt,iEL
+    real(8):: x1,x2,x3,y1,y2,y3,z1,z2,z3,ax,ay,az
+        do  iEL=1,nEL
+        i =ele(iEL,1)
+        j =ele(iEL,2)
+        k =ele(iEL,3)
+        nt=ele(iEL,4)
+
+        x1=xyzful(i,1)
+        x2=xyzful(j,1)
+        x3=xyzful(k,1)
+        y1=xyzful(i,2)
+        y2=xyzful(j,2)
+        y3=xyzful(k,2)
+        z1=xyzful(i,3)
+        z2=xyzful(j,3)
+        z3=xyzful(k,3)
+
+        if(nt==2)then
+        ax = x2-x1
+        ay = y2-y1
+        az = z2-z1
+        areaElem(iEL)=dsqrt( ax*ax + ay*ay + az*az)
+        endif
+
+        if(nt==3)then
+        ax =(z1-z2)*(y3-y2) + (y2-y1)*(z3-z2)
+        ay =(x1-x2)*(z3-z2) + (z2-z1)*(x3-x2)
+        az =(y1-y2)*(x3-x2) + (x2-x1)*(y3-y2)
+        areaElem(iEL)=dsqrt( ax*ax + ay*ay + az*az) * 0.5d0
+        endif
+
+    enddo
+    endsubroutine
+
+    subroutine AoAtoTTT(AoA,TTT)
+    implicit none
+    real(8), parameter:: pi=3.141562653589793d0,eps=1.0d-5
+    real(8)::AoA(3),TTT(3,3),rrx(3,3),rry(3,3),rrz(3,3),vcos,vsin
+    TTT(:,:)=0.0d0
+    TTT(1,1)=1.0d0
+    TTT(2,2)=1.0d0
+    TTT(3,3)=1.0d0
+
+    vcos=dcos(AoA(1))
+    vsin=dsin(AoA(1))
+    if(dabs(AoA(1))<eps)then
+    vcos=1.0d0
+    vsin=0.0d0
+    endif
+    if(dabs(AoA(1)-0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=1.0d0
+    endif
+    if(dabs(AoA(1)+0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=-1.0d0
+    endif
+
+    rrx(1:3,1:3)=reshape([  1.0d0,0.0d0,0.0d0,  &
+                            0.0d0,vcos,vsin, &
+                            0.0d0,-vsin,vcos],[3,3])
+    vcos=dcos(AoA(2))
+    vsin=dsin(AoA(2))
+    if(dabs(AoA(2))<eps)then
+    vcos=1.0d0
+    vsin=0.0d0
+    endif
+    if(dabs(AoA(2)-0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=1.0d0
+    endif
+    if(dabs(AoA(2)+0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=-1.0d0
+    endif
+
+    rry(1:3,1:3)=reshape([  vcos,0.0d0,-vsin,  &
+                            0.0d0,1.0d0,0.0d0, &
+                           vsin,0.0d0,vcos],[3,3])
+
+    vcos=dcos(AoA(3))
+    vsin=dsin(AoA(3))
+    if(dabs(AoA(3))<eps)then
+    vcos=1.0d0
+    vsin=0.0d0
+    endif
+    if(dabs(AoA(3)-0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=1.0d0
+    endif
+    if(dabs(AoA(3)+0.5d0*pi)<eps)then
+    vcos=0.0d0
+    vsin=-1.0d0
+    endif
+
+    rrz(1:3,1:3)=reshape([ vcos,vsin,0.0d0, &
+                          -vsin,vcos,0.0d0, &
+                           0.0d0,0.0d0,1.0d0],[3,3])
+    TTT=matmul(rrz,TTT)
+    TTT=matmul(rry,TTT)
+    TTT=matmul(rrx,TTT)
+
+    end subroutine
 end module SolidSolver

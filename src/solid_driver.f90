@@ -1,0 +1,173 @@
+! Standalone VFIFE solid-only driver linking only VFIFEBeam.o and SolidSolver.o
+! (zero fluid, LBM, or IBM dependencies).
+program solid_driver
+    use SolidSolver, only: BeamSolver, BodyModelVFIFE, Set_SolidSolver_Params
+    implicit none
+
+    character(len=40) :: mesh_file = 'cilia.dat'
+    character(len=128) :: config_file = '', history_file = 'solid_history.dat', tecplot_file = ''
+    real(8) :: Lref = 0.d0, Uref = 0.02d0, denIn = 1.d0
+    real(8) :: denR = 1.2d0, psR = 0.3d0, EmR = 20000.d0, tcR = 0.1d0
+    real(8) :: dampK = 0.d0, dampM = 0.d0
+    real(8) :: XYZo(3) = 0.d0, AoAo(3) = 0.d0
+    real(8) :: dt = 0.0625d0
+    integer :: nsteps = 20, output_every = 1
+    real(8) :: gravity(3) = 0.d0
+    real(8) :: tip_force(3) = 0.d0, tip_moment(3) = 0.d0
+    real(8) :: uniform_force(3) = 0.d0, uniform_moment(3) = 0.d0
+
+    real(8), parameter :: zeros(3) = 0.d0
+    type(BeamSolver) :: beam
+    real(8) :: nAsfac, nLchod, uMax, diameter, Aref, Fref, time, e_tot
+    integer :: cfg_unit, hist_unit, tec_unit, ios, step
+    logical :: has_config, write_hist, write_tec
+
+    namelist /solid_run/ mesh_file, Lref, Uref, denIn, denR, psR, EmR, tcR, &
+        dampK, dampM, XYZo, AoAo, dt, nsteps, output_every, gravity, &
+        tip_force, tip_moment, uniform_force, uniform_moment, history_file, tecplot_file
+
+    ! Read optional namelist configuration from CLI argument or default solid.nml.
+    call get_command_argument(1, config_file, status=ios)
+    if (ios == 0 .and. len_trim(config_file) > 0) then
+        open(newunit=cfg_unit, file=trim(config_file), status='old', action='read', iostat=ios)
+        if (ios /= 0) error stop 'Cannot open configuration file specified on command line'
+        read(cfg_unit, nml=solid_run, iostat=ios)
+        close(cfg_unit)
+        if (ios /= 0) error stop 'Failed to read namelist /solid_run/ from configuration file'
+    else
+        inquire(file='solid.nml', exist=has_config)
+        if (has_config) then
+            open(newunit=cfg_unit, file='solid.nml', status='old', action='read', iostat=ios)
+            if (ios /= 0) error stop 'Cannot open solid.nml'
+            read(cfg_unit, nml=solid_run, iostat=ios)
+            close(cfg_unit)
+            if (ios /= 0) error stop 'Failed to read namelist /solid_run/ from solid.nml'
+        endif
+    endif
+
+    if (dt <= 0.d0 .or. nsteps < 0 .or. output_every < 1) &
+        error stop 'Invalid time-stepping parameters: require dt>0, nsteps>=0, output_every>=1'
+
+    ! Configure and initialise standalone VFIFE circular beam solver.
+    call Set_SolidSolver_Params(dampK, dampM, 0.5d0, 0.25d0, 1.d0, 1.d-7, 30, 0)
+    beam%circular_section = .true.
+    call beam%SetSolver(mesh_file, BodyModelVFIFE, [1, 1, 1, 1, 1, 1], &
+        denR, 0.d0, 0.d0, EmR, psR, tcR, 0.d0, 0.d0, &
+        zeros, XYZo, zeros, zeros, AoAo, zeros, zeros)
+    call beam%Allocate_solid(nAsfac, nLchod)
+    if (Lref <= 0.d0) Lref = nLchod
+    uMax = 0.d0
+    call beam%calculate_angle_material(Lref, Uref, denIn, uMax, [Uref, 0.d0, 0.d0], diameter)
+    call beam%Initialise(0.d0, gravity)
+
+    Aref = Uref**2 / Lref
+    Fref = 0.5d0 * denIn * Uref**2 * (diameter * Lref)
+
+    write(*,'(A)') '========================================================='
+    write(*,'(A,A)') 'Standalone VFIFE solid driver | mesh = ', trim(adjustl(mesh_file))
+    write(*,'(A,I0,A,I0,A,ES12.4,A,ES12.4)') 'nND = ', beam%nND, ', nEL = ', beam%nEL, &
+        ', Lref = ', Lref, ', D = ', diameter
+    write(*,'(A,ES12.4,A,ES12.4,A,ES12.4)') 'E = ', beam%prop(1,1), &
+        ', G = ', beam%prop(1,2), ', rho = ', beam%prop(1,4)
+    write(*,'(A,ES12.4,A,ES12.4,A,I0)') 'vfife max_step = ', beam%vfife%max_step, &
+        ', dt = ', dt, ', nsteps = ', nsteps
+    write(*,'(A)') '========================================================='
+
+    write_hist = (len_trim(history_file) > 0)
+    write_tec = (len_trim(tecplot_file) > 0)
+    if (write_hist) then
+        open(newunit=hist_unit, file=trim(history_file), status='replace', action='write')
+        write(hist_unit,'(A)') '# step time tip_x tip_y tip_z tip_vx tip_vy tip_vz ' // &
+            'tip_rx tip_ry tip_rz E_stretch E_bend E_kin E_total'
+        call write_history_row(hist_unit, 0, 0.d0, beam, e_tot)
+    else
+        call compute_energy(beam, e_tot)
+    endif
+    if (write_tec) then
+        open(newunit=tec_unit, file=trim(tecplot_file), status='replace', action='write')
+        write(tec_unit,'(A)') 'TITLE = "Standalone VFIFE Solid"'
+        write(tec_unit,'(A)') 'VARIABLES = "x" "y" "z" "u" "v" "w" "ax" "ay" "az" ' // &
+            '"fxi" "fyi" "fzi" "fxr" "fyr" "fzr"'
+        call beam%write_solid(Lref, Uref, Aref, Fref, 1, tec_unit)
+    endif
+
+    ! Time integration loop with external-load hook (no fluid/LBM calls).
+    do step = 1, nsteps
+        time = dble(step) * dt
+        call apply_external_loads(beam, time, tip_force, tip_moment, uniform_force, uniform_moment)
+        call beam%structure(1, time, 1, dt, dt)
+        if (mod(step, output_every) == 0 .or. step == nsteps) then
+            if (write_hist) then
+                call write_history_row(hist_unit, step, time, beam, e_tot)
+            elseif (step == nsteps) then
+                call compute_energy(beam, e_tot)
+            endif
+            if (write_tec) call beam%write_solid(Lref, Uref, Aref, Fref, 1, tec_unit)
+        endif
+    enddo
+
+    if (write_hist) close(hist_unit)
+    if (write_tec) close(tec_unit)
+
+    write(*,'(A,I0,A,ES12.4,A,3ES14.6,A,ES14.6)') 'Done: step=', nsteps, ', time=', dble(nsteps)*dt, &
+        ', tip=', beam%xyzful(beam%nND,1:3), ', E_total=', e_tot
+
+contains
+
+    subroutine apply_external_loads(solver, t, tip_f, tip_m, unif_f, unif_m)
+        ! Plug-in point for magnetic dipole torques/forces, virtual sensors,
+        ! analytical fluid drag, or time-varying load replay.
+        type(BeamSolver), intent(inout) :: solver
+        real(8), intent(in) :: t, tip_f(3), tip_m(3), unif_f(3), unif_m(3)
+        real(8) :: half_len
+        integer :: e
+
+        solver%extful = 0.d0
+        if (t < 0.d0) return
+        if (any(unif_f /= 0.d0) .or. any(unif_m /= 0.d0)) then
+            do e = 1, solver%nEL
+                half_len = 0.5d0 * solver%vfife%length(e)
+                solver%extful(e,1:3)   = solver%extful(e,1:3)   + half_len * unif_f
+                solver%extful(e+1,1:3) = solver%extful(e+1,1:3) + half_len * unif_f
+                solver%extful(e,4:6)   = solver%extful(e,4:6)   + half_len * unif_m
+                solver%extful(e+1,4:6) = solver%extful(e+1,4:6) + half_len * unif_m
+            enddo
+        endif
+        solver%extful(solver%nND,1:3) = solver%extful(solver%nND,1:3) + tip_f
+        solver%extful(solver%nND,4:6) = solver%extful(solver%nND,4:6) + tip_m
+    end subroutine apply_external_loads
+
+    subroutine compute_energy(solver, total_energy, strain_energy, kinetic_energy)
+        type(BeamSolver), intent(in) :: solver
+        real(8), intent(out) :: total_energy
+        real(8), intent(out), optional :: strain_energy(2), kinetic_energy
+        real(8) :: internal(solver%nND,6), es(2), e_kin, omega_local(3)
+        integer :: i
+
+        call solver%vfife%internal_loads(solver%xyzful, solver%triad_nn, internal, es)
+        e_kin = 0.5d0 * sum(solver%mssful(:,1:3) * solver%velful(:,1:3)**2)
+        do i = 1, solver%nND
+            omega_local = matmul(transpose(solver%triad_nn(:,:,i)), solver%velful(i,4:6))
+            e_kin = e_kin + 0.5d0 * sum(solver%mssful(i,4:6) * omega_local**2)
+        enddo
+        if (present(strain_energy)) strain_energy = es
+        if (present(kinetic_energy)) kinetic_energy = e_kin
+        total_energy = es(1) + es(2) + e_kin
+    end subroutine compute_energy
+
+    subroutine write_history_row(unit_id, step_idx, t, solver, total_energy)
+        integer, intent(in) :: unit_id, step_idx
+        real(8), intent(in) :: t
+        type(BeamSolver), intent(in) :: solver
+        real(8), intent(out) :: total_energy
+        real(8) :: es(2), e_kin
+        integer :: tip
+
+        tip = solver%nND
+        call compute_energy(solver, total_energy, es, e_kin)
+        write(unit_id,'(I8,1X,14ES20.11)') step_idx, t, &
+            solver%xyzful(tip,1:3), solver%velful(tip,1:3), solver%xyzful(tip,4:6), &
+            es(1), es(2), e_kin, total_energy
+    end subroutine write_history_row
+
+end program solid_driver

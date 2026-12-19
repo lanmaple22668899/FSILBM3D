@@ -66,6 +66,19 @@ To resume, copy the desired `DatContinue/continue<time>` checkpoint to `DatConti
 
 The 3D beam workflow uses [openVFIFE](https://gitee.com/ginkgoltd/openvfife) as an algorithm reference. The surface discretization follows [Chen and Li (2025), §§2.3–2.4](https://doi.org/10.1017/jfm.2025.10199).
 
+To run the VFIFE circular rod without LBM or IBM (linking only `VFIFEBeam.o` and `SolidSolver.o`), build the standalone solid driver with `make CMP=gcc solid` and pass an optional namelist configuration file (defaults to `solid.nml` if present in the working directory):
+
+```sh
+make CMP=gcc solid
+repo="$PWD"
+run=$(mktemp -d "$repo/build-solid-vfife.XXXXXX")
+cp "$repo"/examples/circular_vfife/cilia.dat "$repo"/examples/circular_vfife/solid.nml "$run/"
+cd "$run"
+"$repo/solid_driver" solid.nml
+```
+
+Custom loads (e.g., magnetic dipole torques, virtual sensors, analytical fluid drag, or load replay) can be plugged into `apply_external_loads` in `src/solid_driver.f90`.
+
 ## Run solver
 
 ### prepare work direcotry and input files

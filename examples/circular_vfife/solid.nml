@@ -1,0 +1,28 @@
+&solid_run
+  ! Mesh and reference scales matching examples/circular_vfife/inFlow.dat (L=10, D=1, E=8, rho=1.2)
+  mesh_file      = 'cilia.dat'
+  Lref           = 10.d0
+  Uref           = 0.02d0
+  denIn          = 1.d0
+  denR           = 1.2d0
+  psR            = 0.3d0
+  EmR            = 20000.d0
+  tcR            = 0.1d0
+  dampK          = 0.d0
+  dampM          = 0.05d0
+  XYZo           = 0.d0, 0.d0, 0.d0
+  AoAo           = 0.d0, 0.d0, 0.d0
+  ! Time stepping
+  dt             = 0.5d0
+  nsteps         = 200
+  output_every   = 10
+  ! External loads (set tip/uniform loads or gravity for standalone testing)
+  gravity        = 0.d0, 0.d0, 0.d0
+  tip_force      = 1.d-4, 0.d0, 0.d0
+  tip_moment     = 0.d0, 0.d0, 0.d0
+  uniform_force  = 0.d0, 0.d0, 0.d0
+  uniform_moment = 0.d0, 0.d0, 0.d0
+  ! Outputs (set tecplot_file non-empty to write multi-zone Tecplot body output)
+  history_file   = 'solid_history.dat'
+  tecplot_file   = ''
+/

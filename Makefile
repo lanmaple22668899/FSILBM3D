@@ -27,6 +27,7 @@ CSRC = $(SRCDIR)/forkthread.c
 CPPSRC = $(SRCDIR)/velocitymap.cpp
 OBJ = $(SRC:%.f90=%.o)
 COREOBJ = $(filter-out $(SRCDIR)/main.o,$(OBJ))
+SOLIDOBJ = $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/solid_driver.o
 COBJ = $(CSRC:%.c=%.o)
 CPPOBJ = $(CPPSRC:%.cpp=%.o)
 
@@ -40,7 +41,12 @@ LINKOPT := $(FFLAGS)
 
 all: FSILBM3D
 
-.PHONY: test-vfife
+.PHONY: solid test-vfife
+solid: solid_driver
+
+solid_driver: $(SOLIDOBJ)
+	$(FC) -o $@ $(LINKOPT) $(SOLIDOBJ)
+
 test-vfife: $(COREOBJ) $(COBJ)
 	mkdir -p build-tests
 	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
@@ -59,6 +65,9 @@ $(SRCDIR)/FluidDomain.o: $(SRCDIR)/Solidbody.o
 $(SRCDIR)/LBMBlockComm.o: $(SRCDIR)/FluidDomain.o
 $(SRCDIR)/Util.o: $(SRCDIR)/LBMBlockComm.o
 $(SRCDIR)/main.o: $(SRCDIR)/Util.o
+$(SRCDIR)/solid_driver.o: $(SRCDIR)/solid_driver.f90 $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/SolidSolver.o
+	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
+	mv $(@F) ${SRCDIR}
 
 $(OBJ):$(SRCDIR)%.o : $(SRCDIR)%.f90
 	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
@@ -74,4 +83,4 @@ $(CPPOBJ):$(SRCDIR)%.o : $(SRCDIR)%.cpp
 
 clean:
 	rm -f $(SRCDIR)/*.o $(SRCDIR)/*.mod $(SRCDIR)/*.smod
-	rm -f *.o *.mod *.smod FSILBM3D
+	rm -f *.o *.mod *.smod FSILBM3D solid_driver solid_driver.exe
