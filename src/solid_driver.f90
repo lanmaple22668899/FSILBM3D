@@ -2,6 +2,7 @@
 ! (zero fluid, LBM, or IBM dependencies).
 program solid_driver
     use SolidSolver, only: BeamSolver, BodyModelVFIFE, Set_SolidSolver_Params
+    use VFIFEBeam, only: evaluate_magnetic_loads
     implicit none
 
     character(len=40) :: mesh_file = 'cilia.dat'
@@ -15,6 +16,9 @@ program solid_driver
     real(8) :: gravity(3) = 0.d0
     real(8) :: tip_force(3) = 0.d0, tip_moment(3) = 0.d0
     real(8) :: uniform_force(3) = 0.d0, uniform_moment(3) = 0.d0
+    real(8) :: magR = 0.d0, mag_dir(3) = [1.d0, 0.d0, 0.d0]
+    real(8) :: B_const(3) = 0.d0, B_cos(3) = 0.d0, B_sin(3) = 0.d0
+    real(8) :: B_freq = 0.d0, B_phase = 0.d0
 
     real(8), parameter :: zeros(3) = 0.d0
     type(BeamSolver) :: beam
@@ -24,7 +28,8 @@ program solid_driver
 
     namelist /solid_run/ mesh_file, Lref, Uref, denIn, denR, psR, EmR, tcR, &
         dampK, dampM, XYZo, AoAo, dt, nsteps, output_every, gravity, &
-        tip_force, tip_moment, uniform_force, uniform_moment, history_file, tecplot_file
+        tip_force, tip_moment, uniform_force, uniform_moment, &
+        magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase, history_file, tecplot_file
 
     ! Read optional namelist configuration from CLI argument or default solid.nml.
     call get_command_argument(1, config_file, status=ios)
@@ -49,11 +54,12 @@ program solid_driver
         error stop 'Invalid time-stepping parameters: require dt>0, nsteps>=0, output_every>=1'
 
     ! Configure and initialise standalone VFIFE circular beam solver.
-    call Set_SolidSolver_Params(dampK, dampM, 0.5d0, 0.25d0, 1.d0, 1.d-7, 30, 0)
+    call Set_SolidSolver_Params(dampK, dampM)
     beam%circular_section = .true.
     call beam%SetSolver(mesh_file, BodyModelVFIFE, [1, 1, 1, 1, 1, 1], &
-        denR, 0.d0, 0.d0, EmR, psR, tcR, 0.d0, 0.d0, &
+        denR, EmR, psR, tcR, 0.d0, 0.d0, &
         zeros, XYZo, zeros, zeros, AoAo, zeros, zeros)
+    call beam%SetMagnetic(magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase)
     call beam%Allocate_solid(nAsfac, nLchod)
     if (Lref <= 0.d0) Lref = nLchod
     uMax = 0.d0
@@ -71,6 +77,10 @@ program solid_driver
         ', G = ', beam%prop(1,2), ', rho = ', beam%prop(1,4)
     write(*,'(A,ES12.4,A,ES12.4,A,I0)') 'vfife max_step = ', beam%vfife%max_step, &
         ', dt = ', dt, ', nsteps = ', nsteps
+    if (beam%mag%active) then
+        write(*,'(A,ES12.4,A,3F7.3,A,2ES12.4)') 'Magnetic active: magR = ', magR, &
+            ', dir = ', mag_dir, ', B_freq/phase = ', B_freq, B_phase
+    endif
     write(*,'(A)') '========================================================='
 
     write_hist = (len_trim(history_file) > 0)
@@ -81,7 +91,7 @@ program solid_driver
             'tip_rx tip_ry tip_rz E_stretch E_bend E_kin E_total'
         call write_history_row(hist_unit, 0, 0.d0, beam, e_tot)
     else
-        call compute_energy(beam, e_tot)
+        call compute_energy(beam, 0.d0, e_tot)
     endif
     if (write_tec) then
         open(newunit=tec_unit, file=trim(tecplot_file), status='replace', action='write')
@@ -100,7 +110,7 @@ program solid_driver
             if (write_hist) then
                 call write_history_row(hist_unit, step, time, beam, e_tot)
             elseif (step == nsteps) then
-                call compute_energy(beam, e_tot)
+                call compute_energy(beam, time, e_tot)
             endif
             if (write_tec) call beam%write_solid(Lref, Uref, Aref, Fref, 1, tec_unit)
         endif
@@ -137,11 +147,12 @@ contains
         solver%extful(solver%nND,4:6) = solver%extful(solver%nND,4:6) + tip_m
     end subroutine apply_external_loads
 
-    subroutine compute_energy(solver, total_energy, strain_energy, kinetic_energy)
+    subroutine compute_energy(solver, t, total_energy, strain_energy, kinetic_energy)
         type(BeamSolver), intent(in) :: solver
+        real(8), intent(in) :: t
         real(8), intent(out) :: total_energy
         real(8), intent(out), optional :: strain_energy(2), kinetic_energy
-        real(8) :: internal(solver%nND,6), es(2), e_kin, omega_local(3)
+        real(8) :: internal(solver%nND,6), mag_load(solver%nND,6), es(2), e_kin, e_mag, omega_local(3)
         integer :: i
 
         call solver%vfife%internal_loads(solver%xyzful, solver%triad_nn, internal, es)
@@ -150,9 +161,11 @@ contains
             omega_local = matmul(transpose(solver%triad_nn(:,:,i)), solver%velful(i,4:6))
             e_kin = e_kin + 0.5d0 * sum(solver%mssful(i,4:6) * omega_local**2)
         enddo
+        e_mag = 0.d0
+        if (solver%mag%active) call evaluate_magnetic_loads(solver%mag, t, solver%xyzful, solver%triad_nn, mag_load, e_mag)
         if (present(strain_energy)) strain_energy = es
         if (present(kinetic_energy)) kinetic_energy = e_kin
-        total_energy = es(1) + es(2) + e_kin
+        total_energy = es(1) + es(2) + e_kin + e_mag
     end subroutine compute_energy
 
     subroutine write_history_row(unit_id, step_idx, t, solver, total_energy)
@@ -164,7 +177,7 @@ contains
         integer :: tip
 
         tip = solver%nND
-        call compute_energy(solver, total_energy, es, e_kin)
+        call compute_energy(solver, t, total_energy, es, e_kin)
         write(unit_id,'(I8,1X,14ES20.11)') step_idx, t, &
             solver%xyzful(tip,1:3), solver%velful(tip,1:3), solver%xyzful(tip,4:6), &
             es(1), es(2), e_kin, total_energy

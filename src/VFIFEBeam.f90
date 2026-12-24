@@ -1,20 +1,36 @@
 ! Elastic 3D circular beam using VFIFE point equations and virtual reverse motion.
 ! The element law uses total corotated deformation and a small-strain Euler-Bernoulli section,
-! with optional corotated Kelvin-Voigt stiffness-proportional damping (damp_k).
+! with optional corotated Kelvin-Voigt stiffness-proportional damping (damp_k)
+! and optional body-attached hard-magnetic dipole moments driven by a 3D external field.
 module VFIFEBeam
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     implicit none
     private
-    public :: CircularBeam, SubstepImpedance, cross_product, vector_length, make_frame, orthonormalise_frame, rotation_vector
+    public :: CircularBeam, SubstepImpedance, MagneticDipole, cross_product, vector_length, &
+              make_frame, orthonormalise_frame, rotation_vector, magnetic_field_at, evaluate_magnetic_loads
 
     type :: CircularBeam
         real(8) :: area, second_moment, young, shear, density, max_step, largest_eigen
         real(8), allocatable :: length(:)
     contains
         procedure :: initialise
+        procedure :: initialise_magnetic
         procedure :: internal_loads
         procedure :: advance
     end type CircularBeam
+
+    type :: MagneticDipole
+        logical :: active = .false.
+        real(8), allocatable :: moment_local(:,:) ! (nND, 3), torque scale per unit dimensionless B
+        real(8) :: b_const(3) = 0.d0
+        real(8) :: b_cos(3)   = 0.d0
+        real(8) :: b_sin(3)   = 0.d0
+        real(8) :: freq       = 0.d0
+        real(8) :: phase      = 0.d0              ! radians
+        real(8) :: grad_b(3,3) = 0.d0             ! optional dB_i / dx_j (dimensionless B per length)
+        real(8) :: grad_ref(3) = 0.d0
+        logical :: has_gradient = .false.
+    end type MagneticDipole
 
     type :: SubstepImpedance
         logical :: active = .false.
@@ -80,6 +96,58 @@ contains
         this%largest_eigen = largest
         this%max_step = 1.d0/sqrt(2.d0*largest)
     end subroutine initialise
+
+    subroutine initialise_magnetic(this, mag, mag_stress, mag_dir, b_const, b_cos, b_sin, freq, phase_rad, grad_b, grad_ref)
+        class(CircularBeam), intent(in) :: this
+        type(MagneticDipole), intent(inout) :: mag
+        real(8), intent(in) :: mag_stress, mag_dir(3), b_const(3), b_cos(3), b_sin(3), freq, phase_rad
+        real(8), intent(in), optional :: grad_b(3,3), grad_ref(3)
+        real(8) :: mhat(3), dir_len, half_vol
+        logical :: has_field, has_grad
+        integer :: e, nodes
+
+        if (.not. allocated(this%length)) error stop 'Call CircularBeam%initialise before initialise_magnetic'
+        if (mag_stress < 0.d0 .or. freq < 0.d0) &
+            error stop 'Magnetic dipole requires mag_stress >= 0 and freq >= 0'
+        nodes = size(this%length) + 1
+        if (allocated(mag%moment_local)) then
+            if (size(mag%moment_local,1) /= nodes) deallocate(mag%moment_local)
+        endif
+        if (.not. allocated(mag%moment_local)) allocate(mag%moment_local(nodes,3))
+
+        mag%moment_local = 0.d0
+        mag%b_const = b_const
+        mag%b_cos = b_cos
+        mag%b_sin = b_sin
+        mag%freq = freq
+        mag%phase = phase_rad
+        mag%grad_b = 0.d0
+        mag%grad_ref = 0.d0
+        has_grad = .false.
+        if (present(grad_b)) then
+            mag%grad_b = grad_b
+            has_grad = any(grad_b /= 0.d0)
+        endif
+        if (present(grad_ref)) mag%grad_ref = grad_ref
+        mag%has_gradient = has_grad
+
+        has_field = (vector_length(b_const) > 0.d0 .or. vector_length(b_cos) > 0.d0 .or. &
+                     vector_length(b_sin) > 0.d0 .or. has_grad)
+        if (mag_stress <= 0.d0 .or. .not. has_field) then
+            mag%active = .false.
+            return
+        endif
+
+        dir_len = vector_length(mag_dir)
+        if (dir_len <= 1.d-12) error stop 'Magnetic dipole requires a nonzero magnetization direction'
+        mhat = mag_dir / dir_len
+        do e = 1, nodes - 1
+            half_vol = 0.5d0 * this%area * this%length(e)
+            mag%moment_local(e,1:3)   = mag%moment_local(e,1:3)   + (mag_stress * half_vol) * mhat
+            mag%moment_local(e+1,1:3) = mag%moment_local(e+1,1:3) + (mag_stress * half_vol) * mhat
+        enddo
+        mag%active = .true.
+    end subroutine initialise_magnetic
 
     subroutine internal_loads(this, position, frame, load, energy, velocity, damp_k)
         class(CircularBeam), intent(in) :: this
@@ -151,17 +219,21 @@ contains
         enddo
     end subroutine internal_loads
 
-    subroutine advance(this, interval, damping, external, inertia, position, frame, velocity, acceleration, damp_k, imp)
+    subroutine advance(this, interval, damping, external, inertia, position, frame, velocity, acceleration, &
+                       damp_k, imp, mag, t_start, mag_load_out)
         class(CircularBeam), intent(in) :: this
         real(8), intent(in) :: interval, damping, external(:,:), inertia(:,:)
         real(8), intent(inout) :: position(:,:), frame(:,:,:), velocity(:,:)
         real(8), intent(out) :: acceleration(:,:)
-        real(8), intent(in), optional :: damp_k
+        real(8), intent(in), optional :: damp_k, t_start
         type(SubstepImpedance), intent(inout), optional :: imp
+        type(MagneticDipole), intent(in), optional :: mag
+        real(8), intent(out), optional :: mag_load_out(:,:)
         real(8) :: load(size(position,1),6), momentum(size(position,1),3), vel_work(size(position,1),6), energy(2)
-        real(8) :: imp_load(size(position,1),6), nrate(size(position,1))
+        real(8) :: imp_load(size(position,1),6), mag_load(size(position,1),6), nrate(size(position,1))
         real(8) :: step_cap, step, half, decay, kick, omega(3), midframe(3,3), kv, max_rate, invs2, tlt, w_half
-        logical :: use_imp
+        real(8) :: t0, t_stage, b_bound, mag_eigen, m_norm, grad_span
+        logical :: use_imp, use_mag
         integer :: n, stages, stage, i, left, right
 
         n = size(position,1)
@@ -169,8 +241,29 @@ contains
         if (present(damp_k)) kv = max(0.d0, damp_k)
         use_imp = .false.
         if (present(imp)) use_imp = imp%active
+        use_mag = .false.
+        if (present(mag)) use_mag = mag%active
+        t0 = 0.d0
+        if (present(t_start)) t0 = t_start
         step_cap = this%max_step
         if (kv > 0.d0) step_cap = min(step_cap, 0.25d0/(kv*this%largest_eigen))
+        if (use_mag) then
+            b_bound = vector_length(mag%b_const) + vector_length(mag%b_cos) + vector_length(mag%b_sin)
+            if (mag%has_gradient) then
+                grad_span = 0.d0
+                do i = 2, n
+                    grad_span = max(grad_span, vector_length(position(i,1:3) - mag%grad_ref))
+                enddo
+                b_bound = b_bound + sqrt(sum(mag%grad_b**2)) * max(grad_span, sum(this%length))
+            endif
+            mag_eigen = 0.d0
+            do i = 2, n
+                m_norm = vector_length(mag%moment_local(i,:))
+                mag_eigen = max(mag_eigen, m_norm * b_bound / minval(inertia(i,4:6)))
+            enddo
+            if (mag_eigen > 0.d0) step_cap = min(step_cap, 1.d0 / sqrt(2.d0 * (this%largest_eigen + mag_eigen)))
+            if (mag%freq > 0.d0) step_cap = min(step_cap, 1.d0 / (32.d0 * mag%freq))
+        endif
         if (use_imp) then
             nrate = 0.d0
             do i = 2, n
@@ -202,14 +295,16 @@ contains
             w_half = 0.5d0 * interval / dble(stages)
             imp%time_accum = imp%time_accum + interval
         endif
+        mag_load = 0.d0
+        if (use_mag) call evaluate_magnetic_loads(mag, t0, position, frame, mag_load)
         do stage = 1, stages
             if (use_imp) then
                 imp%vel_accum = imp%vel_accum + w_half * vel_work
                 imp%load_accum = imp%load_accum + w_half * imp_load
             endif
             do i = 2, n
-                velocity(i,1:3) = decay*velocity(i,1:3) + kick*(external(i,1:3)+imp_load(i,1:3)-load(i,1:3))/inertia(i,1:3)
-                momentum(i,:) = decay*momentum(i,:) + kick*(external(i,4:6)+imp_load(i,4:6)-load(i,4:6))
+                velocity(i,1:3) = decay*velocity(i,1:3) + kick*(external(i,1:3)+imp_load(i,1:3)+mag_load(i,1:3)-load(i,1:3))/inertia(i,1:3)
+                momentum(i,:) = decay*momentum(i,:) + kick*(external(i,4:6)+imp_load(i,4:6)+mag_load(i,4:6)-load(i,4:6))
                 position(i,1:3) = position(i,1:3) + step*velocity(i,1:3)
                 omega = angular_velocity(frame(:,:,i), inertia(i,4:6), momentum(i,:))
                 midframe = matmul(rotation_matrix(half*omega),frame(:,:,i))
@@ -224,9 +319,11 @@ contains
                 imp%vel_accum = imp%vel_accum + w_half * vel_work
                 imp%load_accum = imp%load_accum + w_half * imp_load
             endif
+            t_stage = t0 + dble(stage) * step
+            if (use_mag) call evaluate_magnetic_loads(mag, t_stage, position, frame, mag_load)
             do i = 2, n
-                velocity(i,1:3) = decay*velocity(i,1:3) + kick*(external(i,1:3)+imp_load(i,1:3)-load(i,1:3))/inertia(i,1:3)
-                momentum(i,:) = decay*momentum(i,:) + kick*(external(i,4:6)+imp_load(i,4:6)-load(i,4:6))
+                velocity(i,1:3) = decay*velocity(i,1:3) + kick*(external(i,1:3)+imp_load(i,1:3)+mag_load(i,1:3)-load(i,1:3))/inertia(i,1:3)
+                momentum(i,:) = decay*momentum(i,:) + kick*(external(i,4:6)+imp_load(i,4:6)+mag_load(i,4:6)-load(i,4:6))
                 vel_work(i,1:3) = velocity(i,1:3)
                 vel_work(i,4:6) = angular_velocity(frame(:,:,i), inertia(i,4:6), momentum(i,:))
             enddo
@@ -238,15 +335,52 @@ contains
         enddo
         call this%internal_loads(position, frame, load, energy, vel_work, kv)
         if (use_imp) call evaluate_substep_impedance(imp, vel_work, imp_load)
+        if (use_mag) call evaluate_magnetic_loads(mag, t0 + interval, position, frame, mag_load)
+        if (present(mag_load_out)) mag_load_out = mag_load
         acceleration = 0.d0
         do i = 2, n
             velocity(i,4:6) = vel_work(i,4:6)
-            acceleration(i,1:3) = (external(i,1:3)+imp_load(i,1:3)-load(i,1:3))/inertia(i,1:3) - damping*velocity(i,1:3)
+            acceleration(i,1:3) = (external(i,1:3)+imp_load(i,1:3)+mag_load(i,1:3)-load(i,1:3))/inertia(i,1:3) - damping*velocity(i,1:3)
             acceleration(i,4:6) = angular_velocity(frame(:,:,i), inertia(i,4:6), &
-                external(i,4:6)+imp_load(i,4:6)-load(i,4:6)-cross_product(velocity(i,4:6),momentum(i,:))) - damping*velocity(i,4:6)
+                external(i,4:6)+imp_load(i,4:6)+mag_load(i,4:6)-load(i,4:6)-cross_product(velocity(i,4:6),momentum(i,:))) - damping*velocity(i,4:6)
         enddo
         if (.not. all(ieee_is_finite(velocity))) error stop 'Nonfinite VFIFE velocity'
     end subroutine advance
+
+    pure subroutine magnetic_field_at(mag, time, position, b_field)
+        type(MagneticDipole), intent(in) :: mag
+        real(8), intent(in) :: time, position(3)
+        real(8), intent(out) :: b_field(3)
+        real(8), parameter :: two_pi = 2.d0 * acos(-1.d0)
+        real(8) :: angle
+
+        angle = two_pi * mag%freq * time + mag%phase
+        b_field = mag%b_const + mag%b_cos * cos(angle) + mag%b_sin * sin(angle)
+        if (mag%has_gradient) b_field = b_field + matmul(mag%grad_b, position - mag%grad_ref)
+    end subroutine magnetic_field_at
+
+    pure subroutine evaluate_magnetic_loads(mag, time, position, frame, mag_load, mag_energy)
+        type(MagneticDipole), intent(in) :: mag
+        real(8), intent(in) :: time, position(:,:), frame(:,:,:)
+        real(8), intent(out) :: mag_load(:,:)
+        real(8), intent(out), optional :: mag_energy
+        real(8) :: m_global(3), b_field(3), pot
+        integer :: i, n
+
+        mag_load = 0.d0
+        pot = 0.d0
+        if (mag%active) then
+            n = size(position,1)
+            do i = 2, n
+                m_global = matmul(frame(:,:,i), mag%moment_local(i,:))
+                call magnetic_field_at(mag, time, position(i,1:3), b_field)
+                mag_load(i,4:6) = cross_product(m_global, b_field)
+                if (mag%has_gradient) mag_load(i,1:3) = matmul(transpose(mag%grad_b), m_global)
+                if (present(mag_energy)) pot = pot - dot_product(m_global, b_field)
+            enddo
+        endif
+        if (present(mag_energy)) mag_energy = pot
+    end subroutine evaluate_magnetic_loads
 
     pure subroutine evaluate_substep_impedance(imp, velocity, imp_load)
         type(SubstepImpedance), intent(in) :: imp

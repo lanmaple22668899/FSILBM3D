@@ -310,36 +310,20 @@ $PBS_WDIR/$PBS_ENAME
 
 - **SolidBody**
 
-  1. *IBPenaltyalpha* : Velocity correction parameter of the penalty function in the IBM method
+  1. *IBPenaltyalpha* *[dampK [dampM]]* : Velocity correction parameter of the penalty function in the IBM method, followed by optional stiffness-proportional Kelvin–Voigt damping time scale `dampK` and mass damping rate `dampM` (both default to `0`)
 
-  2. *alphaf* : Parameter for correcting torsion in the mass matrix
+  2. *nFish, nfishGroup* *[0]* : Total number of solid bodies and number of body groups (legacy `isKB /= 0`, `alphaf`, `NewmarkGamma/NewmarkBeta`, and `dtolFEM/ntolFEM` lines have been removed; trailing `0` is accepted for backward compatibility)
 
-  3. *NewmarkGamma, NewmarkBeta*: Parameters of the Newmark method
+  3. *fishnum (fishGroup)* : Number of solid bodies in the specific group
 
-  4. *dampK, dampM* : Stiffness damping K, mass damping M
+  4. *numX,numY,numZ* : Number of arrangements of multiple bodies in the x, y, and z directions
 
-  5. *dtolFEM, ntolFEM* : Maximum number of iterations and error tolerance for the FEM method
+  5. *FEmeshName(iFish)* : The name of the body mesh file in the specific group (`Frame3D` `.dat`)
 
-  6. *nFish* : Total number of the solid bodies
-
-  7. *nfishGroup* : Numbers of the solid bodies type
-
-  8. *isKB* :  Determining the kind of parameters of the flexible bodies 
-
-     * 0 : *KB, KS*(Bending Stiffness, Stretching Stiffness)
-     * 1 : *EmR, TcR* (Elastic Modulus Ratio, Characteristic Time Ratio)
-
-  9. *fishnum  (fishGroup)* : The number of the solid bodies in the specific type
-
-  10. *numX,numY,numZ* : Number of arrangements of multiple bodies in the x, y, and z directions  
-
-  11. *FEmeshName(iFish)* : The name of the body mesh file  in the specific type
-
-  12. *iBodyModel(iFish)* : Choose for the body models
+  6. *iBodyModel(iFish)* : Choose for the body models
 
       + 1: rigid body
-      + 2: flexible body with the original FEM solver
-      + 3: flexible circular rod with VFIFE
+      + 3: flexible circular rod with VFIFE (legacy implicit FEM model `2` has been removed)
 
   13. *iBodyType(iFish)* : Type of virtual object
 
@@ -369,6 +353,18 @@ $PBS_WDIR/$PBS_ENAME
   22. *AoAo, AoAAmpl, AoAPhi* : Parameters for body rotation
 
        - $Theta = AoAo + AoAAmpl * dcos(2.0 * pi * Freq * time + AoAPhi)$
+
+- **MagneticDipole** *(optional, for uniformly magnetized hard-magnetic VFIFE cilia)*
+
+  Add this optional section anywhere in `inFlow.dat` to attach a body-fixed hard-magnetic dipole moment $\mathbf{m}_i = M_r V_i\,\mathbf{R}_i\hat{\mathbf{m}}^{\mathrm{loc}}$ to every VFIFE node (using the same half-element volume allocation as lumped mass, $V_i=\sum_{e\ni i}\frac12 A L_e$). Magnetic torques $\boldsymbol{\tau}_i=\mathbf{m}_i\times\mathbf{B}(t)$ are evaluated inside every VFIFE structural substep and stored separately in `magful` without altering hydrodynamic `extful`.
+
+  1. *magR* *[mx my mz]* : Dimensionless magnetic torque density ratio $\mathrm{magR} = M_r B_{\mathrm{ref}}/(\rho_f U_{\mathrm{ref}}^2)$ and optional magnetization unit direction in the local material frame (`e1` = root-to-tip axis, defaults to `1 0 0`). The magneto-elastic number is $\Lambda = 16(L/D)^2\,\mathrm{magR}/\mathrm{EmR}$.
+  2. *b_const(1:3)* : Dimensionless constant field $\mathbf{B}_0/B_{\mathrm{ref}}$.
+  3. *b_cos(1:3)* : Dimensionless cosine component $\mathbf{B}_c/B_{\mathrm{ref}}$.
+  4. *b_sin(1:3)* : Dimensionless sine component $\mathbf{B}_s/B_{\mathrm{ref}}$.
+  5. *mag_freq, mag_phase_deg* *[phase_grad_deg(1:3)]* : Field frequency $f_B$ (in solver time units), initial phase in degrees, and optional spatial phase gradient (deg per unit length) for metachronal waves across cilia arrays.
+
+  The applied field is $\tilde{\mathbf{B}}(t)=\mathbf{b}_0+\mathbf{b}_c\cos(2\pi f_B t+\phi_B)+\mathbf{b}_s\sin(2\pi f_B t+\phi_B)$, covering static, oscillating, planar rotating, and 3D tilted conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$.
 
 - **ProbingFluid**
 

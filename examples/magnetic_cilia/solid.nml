@@ -1,0 +1,30 @@
+&solid_run
+  ! Standalone hard-magnetic VFIFE cilia driven by a tilted conical rotating field.
+  mesh_file      = 'cilia.dat'
+  Lref           = 10.d0
+  Uref           = 0.02d0
+  denIn          = 1.d0
+  denR           = 1.2d0
+  psR            = 0.3d0
+  EmR            = 20000.d0
+  tcR            = 0.1d0
+  dampK          = 0.d0
+  dampM          = 0.05d0
+  XYZo           = 0.d0, 0.d0, 0.d0
+  AoAo           = 0.d0, 0.d0, 0.d0
+  ! Time stepping
+  dt             = 0.5d0
+  nsteps         = 200
+  output_every   = 10
+  ! Hard-magnetic dipole parameters (Lambda = 16*(L/D)^2*(magR/EmR) = 8.0)
+  magR           = 100.d0
+  mag_dir        = 1.d0, 0.d0, 0.d0
+  B_const        = 0.d0, 0.d0, 0.8660254d0
+  B_cos          = 0.5d0, 0.d0, 0.d0
+  B_sin          = 0.d0, 0.5d0, 0.d0
+  B_freq         = 0.002d0
+  B_phase        = 0.d0
+  ! Outputs
+  history_file   = 'magnetic_history.dat'
+  tecplot_file   = ''
+/

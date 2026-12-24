@@ -86,47 +86,58 @@ module SolidBody
         implicit none
         character(LEN=*),intent(in):: filename
         character(LEN=256):: buffer
-        real(8):: alphaf,NewmarkGamma,NewmarkBeta,dampK,dampM,dtolFEM
-        integer:: isKB,ntolFEM
+        real(8):: dampK,dampM,magR,mag_dir(3),mag_b0(3),mag_bc(3),mag_bs(3),mag_freq,mag_phase_deg,phase_grad_deg(3)
+        integer:: isKB
+        logical:: has_mag
         integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment
         character(LEN=40) :: t_FEmeshName,keywordstr
         integer:: t_iBodyModel,t_iBodyType,t_isMotionGiven(6)
-        real(8):: t_denR,t_psR,t_EmR,t_tcR,t_KB,t_KS,t_St
+        real(8):: t_denR,t_psR,t_EmR,t_tcR,t_St
         real(8):: t_freq,firstXYZ(1:3),deltaXYZ(1:3)
         real(8):: t_initXYZVel(3),t_XYZAmpl(3),t_XYZPhi(3),t_AoAo(3),t_AoAAmpl(3),t_AoAPhi(3)
         integer:: order1=0,order2=0,order3=0,lineX,lineY,lineZ
         character(LEN=40),allocatable:: FEmeshName(:)
         integer,allocatable:: iBodyModel(:),iBodyType(:),isMotionGiven(:,:),ring_points(:),cap_bands(:)
-        real(8),allocatable:: denR(:),psR(:),EmR(:),tcR(:),KB(:),KS(:)
+        real(8),allocatable:: denR(:),psR(:),EmR(:),tcR(:)
         real(8),allocatable:: initXYZVel(:,:),XYZAmpl(:,:),XYZPhi(:,:),freq(:),St(:)
         real(8),allocatable:: AoAo(:,:),AoAAmpl(:,:),AoAPhi(:,:)
         ! read body parameters from inflow file
         open(unit=111, file=filename, status='old', action='read')
         keywordstr = 'SolidBody'
         call found_keyword(111,keywordstr)
+        ! Header line 1: IBPenaltyAlpha [dampK [dampM]]
         call readNextData(111, buffer)
-        read(buffer,*)    m_IBPenaltyAlpha,alphaf
-        call readNextData(111, buffer)
-        read(buffer,*)    NewmarkGamma,NewmarkBeta
-        call readNextData(111, buffer)
-        read(buffer,*)    dampK,dampM
-        call readNextData(111, buffer)
-        read(buffer,*)    dtolFEM,ntolFEM
-        call readNextData(111, buffer)
-        read(buffer,*)    m_nFish,m_nGroup,isKB
+        comment = index(buffer,'!')
+        if (comment > 0) buffer(comment:) = ' '
+        if (len_trim(buffer) == 0) error stop 'Empty SolidBody header line'
+        dampK = 0.d0
+        dampM = 0.d0
+        read(buffer,*,iostat=ios) m_IBPenaltyAlpha, dampK, dampM
+        if (ios > 0) error stop 'Invalid SolidBody header line: expected alpha [dampK [dampM]]'
         if(m_IBPenaltyAlpha.le.1.d-6) then
             write(*,*) 'ERROR: IBPenaltyalpha should be positive (default 1)', m_IBPenaltyAlpha
             stop
         endif
+        if (dampK < 0.d0 .or. dampM < 0.d0) error stop 'Solid damping parameters dampK and dampM must be nonnegative'
+        ! Header line 2: nFish nGroup [0]
+        call readNextData(111, buffer)
+        comment = index(buffer,'!')
+        if (comment > 0) buffer(comment:) = ' '
+        if (len_trim(buffer) == 0) error stop 'Empty SolidBody count line'
+        m_nFish = -1
+        m_nGroup = -1
+        isKB = 0
+        read(buffer,*,iostat=ios) m_nFish, m_nGroup, isKB
+        if (ios > 0 .or. m_nFish < 0 .or. m_nGroup < 0 .or. (m_nFish > 0 .and. m_nGroup == 0)) &
+            error stop 'Invalid SolidBody count line: expected nFish nGroup [0]'
+        if (isKB /= 0) error stop 'Legacy isKB/=0 mode has been removed; use direct material ratios (0 or omit)'
         ! set solid solver global parameters
-        call Set_SolidSolver_Params(dampK,dampM,NewmarkGamma,NewmarkBeta,alphaf,dtolFEM,ntolFEM,isKB)
+        call Set_SolidSolver_Params(dampK,dampM)
         allocate(FEmeshName(m_nFish),m_fishNum(m_nGroup+1),iBodyModel(m_nFish),iBodyType(m_nFish),isMotionGiven(6,m_nFish), &
                 ring_points(m_nFish),cap_bands(m_nFish), &
-                denR(m_nFish),psR(m_nFish),EmR(m_nFish),tcR(m_nFish),KB(m_nFish),KS(m_nFish),initXYZVel(3,m_nFish), & 
+                denR(m_nFish),psR(m_nFish),EmR(m_nFish),tcR(m_nFish),initXYZVel(3,m_nFish), &
                 m_XYZo(3,m_nFish),m_numX(m_nGroup),m_numY(m_nGroup),m_numZ(m_nGroup),XYZAmpl(3,m_nFish),XYZPhi(3,m_nFish), &
                 freq(m_nFish),St(m_nFish),AoAo(3,m_nFish),AoAAmpl(3,m_nFish),AoAPhi(3,m_nFish))
-        KB = 0.d0
-        KS = 0.d0
         EmR = 0.d0
         tcR = 0.d0
         ! read fish parameters for each type
@@ -147,6 +158,8 @@ module SolidBody
                 if (ios > 0 .or. t_ring_points < 3 .or. t_cap_bands < 0) &
                     error stop 'Invalid circular rod marker counts'
             endif
+            if (t_iBodyModel == 2) &
+                error stop 'Legacy FEM model (2) has been removed; use VFIFE (3) or rigid body (1)'
             call readNextData(111, buffer)
             read(buffer,*)    t_isMotionGiven(1:3)
             call readNextData(111, buffer)
@@ -154,11 +167,7 @@ module SolidBody
             call readNextData(111, buffer)
             read(buffer,*)    t_denR,t_psR
             call readNextData(111, buffer)
-            if(isKB==0) then
-                read(buffer,*)    t_EmR,t_tcR
-            else
-                read(buffer,*)    t_KB,t_KS
-            endif
+            read(buffer,*)    t_EmR,t_tcR
             call readNextData(111, buffer)
             read(buffer,*)    t_freq,t_St
             call readNextData(111, buffer)
@@ -190,13 +199,8 @@ module SolidBody
                 isMotionGiven(1:6,iFish)=t_isMotionGiven(1:6)
                 denR(iFish)= t_denR
                 psR(iFish) = t_psR
-                if(isKB==0) then
-                    EmR(iFish) = t_EmR
-                    tcR(iFish) = t_tcR
-                elseif(isKB==1) then
-                    KB(iFish)  = t_KB
-                    KS(iFish)  = t_KS
-                endif
+                EmR(iFish) = t_EmR
+                tcR(iFish) = t_tcR
                 freq(iFish) = t_freq
                 St(iFish) = t_St
                 initXYZVel(1:3,iFish)= t_initXYZVel(1:3)
@@ -225,8 +229,8 @@ module SolidBody
             if (iBodyType(iFish) == BodyTypeCylinder) then
                 if (iBodyModel(iFish) /= BodyModelVFIFE .and. iBodyModel(iFish) /= 1) &
                     error stop 'Circular rod supports the VFIFE (3) and fixed rigid (1) models'
-                if (isKB /= 0 .or. any(initXYZVel(:,iFish) /= 0.d0) .or. any(XYZAmpl(:,iFish) /= 0.d0) .or. &
-                    any(AoAAmpl(:,iFish) /= 0.d0)) error stop 'Circular rod requires isKB=0 and a stationary root'
+                if (any(initXYZVel(:,iFish) /= 0.d0) .or. any(XYZAmpl(:,iFish) /= 0.d0) .or. &
+                    any(AoAAmpl(:,iFish) /= 0.d0)) error stop 'Circular rod requires a stationary root'
                 VBodies(iFish)%rbm%circular_section = .true.
                 VBodies(iFish)%ring_points = ring_points(iFish)
                 VBodies(iFish)%cap_bands = cap_bands(iFish)
@@ -236,10 +240,60 @@ module SolidBody
             endif
             call VBodies(iFish)%rbm%SetSolver(FEmeshName(iFish),&
                 iBodyModel(iFish),isMotionGiven(1:6,iFish), &
-                denR(iFish),KB(iFish),KS(iFish),EmR(iFish),psR(iFish),tcR(iFish),St(iFish), &
+                denR(iFish),EmR(iFish),psR(iFish),tcR(iFish),St(iFish), &
                 freq(iFish),initXYZVel(1:3,iFish),m_XYZo(1:3,iFish),XYZAmpl(1:3,iFish),XYZPhi(1:3,iFish), &
                 AoAo(1:3,iFish),AoAAmpl(1:3,iFish),AoAPhi(1:3,iFish))
         enddo
+        ! Optional MagneticDipole section (uniformly magnetized hard-magnetic VFIFE cilia)
+        open(unit=111, file=filename, status='old', action='read')
+        call found_optional_keyword(111, 'MagneticDipole', has_mag)
+        if (has_mag) then
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            if (len_trim(buffer) == 0) error stop 'Empty MagneticDipole strength line'
+            mag_dir = [1.d0, 0.d0, 0.d0]
+            read(buffer, *, iostat=ios) magR, mag_dir(1:3)
+            if (ios > 0 .or. magR < 0.d0) error stop 'Invalid MagneticDipole line 1: expected magR>=0 [mx my mz]'
+
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            read(buffer, *, iostat=ios) mag_b0(1:3)
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 2: expected b_const(1:3)'
+
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            read(buffer, *, iostat=ios) mag_bc(1:3)
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 3: expected b_cos(1:3)'
+
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            read(buffer, *, iostat=ios) mag_bs(1:3)
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 4: expected b_sin(1:3)'
+
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            if (len_trim(buffer) == 0) error stop 'Empty MagneticDipole frequency/phase line'
+            mag_phase_deg = 0.d0
+            phase_grad_deg = 0.d0
+            read(buffer, *, iostat=ios) mag_freq, mag_phase_deg, phase_grad_deg(1:3)
+            if (ios > 0 .or. mag_freq < 0.d0) &
+                error stop 'Invalid MagneticDipole line 5: expected freq>=0 phase_deg [phase_grad_deg(1:3)]'
+
+            if (m_nFish > 0) then
+                do iFish = 1, m_nFish
+                    if (iBodyModel(iFish) == BodyModelVFIFE) then
+                        call VBodies(iFish)%rbm%SetMagnetic(magR, mag_dir, mag_b0, mag_bc, mag_bs, mag_freq, &
+                            mag_phase_deg + dot_product(phase_grad_deg, m_XYZo(1:3,iFish) - m_XYZo(1:3,1)))
+                    endif
+                enddo
+            endif
+        endif
+        close(111)
     end subroutine read_solid_files
 
 
@@ -278,7 +332,8 @@ module SolidBody
                 stop
             endif
         elseif(flow%UrefType==5) then
-            flow%Uref = flow%Lref * MAXVAL(VBodies(:)%rbm%Freq)
+            flow%Uref = flow%Lref * max(MAXVAL(VBodies(:)%rbm%Freq), MAXVAL(VBodies(:)%rbm%mag_freq))
+            if (flow%Uref <= 0.d0) error stop 'UrefType=5 requires positive body or magnetic field frequency'
         elseif(flow%UrefType==6) then
             do iFish=1,m_nFish
             nUref(iFish)=2.d0*pi*VBodies(iFish)%rbm%Freq*MAXVAL(dabs(VBodies(iFish)%rbm%xyzAmpl(1:3)))
@@ -296,7 +351,9 @@ module SolidBody
         if(flow%TrefType==0) then
             flow%Tref = flow%Lref / flow%Uref
         elseif(flow%TrefType==1) then
-            flow%Tref = 1 / maxval(VBodies(:)%rbm%Freq)
+            if (max(maxval(VBodies(:)%rbm%Freq), maxval(VBodies(:)%rbm%mag_freq)) <= 0.d0) &
+                error stop 'TrefType=1 requires positive body or magnetic field frequency'
+            flow%Tref = 1.d0 / max(maxval(VBodies(:)%rbm%Freq), maxval(VBodies(:)%rbm%mag_freq))
         else
             write(*,*) 'Use input reference time'
         endif
@@ -538,6 +595,15 @@ module SolidBody
                 write(111,'(A,ES18.10)') 'Cylinder diameter = ', 2.d0*VBodies(iFish)%radius
                 if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) &
                     write(111,'(A,ES18.10)') 'VFIFE maximum structural substep = ', VBodies(iFish)%rbm%vfife%max_step
+                if (VBodies(iFish)%rbm%mag%active) then
+                    write(111,'(A,ES18.10)') 'Magnetic dipole magR   = ', VBodies(iFish)%rbm%magR
+                    write(111,'(A,3ES16.8)') 'Magnetic local dir     = ', VBodies(iFish)%rbm%mag_dir
+                    write(111,'(A,3ES16.8)') 'Magnetic init global m = ', sum(VBodies(iFish)%rbm%mag%moment_local(2:,:), dim=1)
+                    write(111,'(A,3ES16.8)') 'Magnetic B_const       = ', VBodies(iFish)%rbm%mag%b_const
+                    write(111,'(A,3ES16.8)') 'Magnetic B_cos         = ', VBodies(iFish)%rbm%mag%b_cos
+                    write(111,'(A,3ES16.8)') 'Magnetic B_sin         = ', VBodies(iFish)%rbm%mag%b_sin
+                    write(111,'(A,2ES16.8)') 'Magnetic freq, phase_d = ', VBodies(iFish)%rbm%mag_freq, VBodies(iFish)%rbm%mag_phase_deg
+                endif
             endif
         enddo
         write(111,'(A      )')'===================================================================='
@@ -1019,7 +1085,7 @@ module SolidBody
         ! update virtual body shape and velocity
         do i = 1, bodies(0)
             iFish = bodies(i)
-            if (VBodies(iFish)%v_move == 1 .or. VBodies(iFish)%rbm%iBodyModel >= 2 .or. VBodies(iFish)%count_Interp == 0) then
+            if (VBodies(iFish)%v_move == 1 .or. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE .or. VBodies(iFish)%count_Interp == 0) then
                 if (VBodies(iFish)%v_type == BodyTypeCylinder) then
                     call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions)
                 else

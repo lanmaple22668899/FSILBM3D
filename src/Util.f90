@@ -30,6 +30,40 @@
         endif
     END SUBROUTINE
 
+    ! Search for an optional section keyword in inFlow.dat without aborting if absent.
+    subroutine found_optional_keyword(fileID, keyword, found)
+        implicit none
+        integer, intent(in) :: fileID
+        character(len=*), intent(in) :: keyword
+        logical, intent(out) :: found
+        character(len=256) :: line, key
+        integer :: ios, comment, i, code
+
+        found = .false.
+        key = adjustl(keyword)
+        do i = 1, len_trim(key)
+            code = iachar(key(i:i))
+            if (code >= iachar('A') .and. code <= iachar('Z')) key(i:i) = achar(code + 32)
+        enddo
+        rewind(fileID)
+        do
+            read(fileID, '(a)', iostat=ios) line
+            if (ios /= 0) exit
+            comment = index(line, '!')
+            if (comment > 0) line(comment:) = ' '
+            line = adjustl(line)
+            if (len_trim(line) == 0 .or. line(1:1) == '#') cycle
+            do i = 1, len_trim(line)
+                code = iachar(line(i:i))
+                if (code >= iachar('A') .and. code <= iachar('Z')) line(i:i) = achar(code + 32)
+            enddo
+            if (trim(line) == trim(key)) then
+                found = .true.
+                exit
+            endif
+        enddo
+    end subroutine found_optional_keyword
+
     ! Convert an uppercase string to lowercase
     SUBROUTINE to_lowercase(string)
         implicit none

@@ -1,0 +1,66 @@
+# Local 3D hard-magnetic cilia IBM-VFIFE example (quiescent fluid, tilted conical rotating field).
+# D=1, L=10, f_B=0.002 -> Uref=L*f_B=0.02, Tref=1/f_B=500, Re=20 -> nu=0.01, tau=0.98.
+# Lambda = 16*(L/D)^2*(magR/EmR) = 16*100*(100/20000) = 8.0.
+Parallel
+4
+EndParallel
+FlowCondition
+0 1                              ! fresh start, automatic VFIFE substeps
+0.002499 0.00125                 ! 20 fluid steps (dt=dh=0.0625), checkpoint every 10
+0 0.0025
+1 0.000625 0.000125              ! flow, body and monitoring outputs
+20 1                             ! Re, fluid density
+0 0 0                            ! quiescent fluid
+0 0 0 0
+0 0 0
+0 0 0
+1 10                             ! prescribed Lref=L
+1 500                            ! TrefType=1 -> Tref=1/mag_freq
+5 0.02                           ! UrefType=5 -> Uref=Lref*mag_freq
+12 1e-3                          ! IBM iteration cap, slip tolerance
+1
+ENDFlowCondition
+FluidBlocks
+1
+1 1 0 0
+97 65 193
+0.0625 -2 -2 0                   ! D/16, x=[-2,4], y=[-2,2], z=[0,12]
+101 103 302 302 201 302          ! zero-vel inlet, outlet, slip sides, no-slip bed, slip top
+0 0 0 0 0 0 0 0 0 0
+ENDFluidBlocks
+SolidBody
+0.03                             ! IBM relaxation (optional: dampK, dampM; default 0, 0)
+1 1                              ! one body, one group
+1 1 1 1
+cilia.dat
+3 2                              ! VFIFE, circular IBM (default 256 points/ring and 8 cap bands)
+1 1 1
+1 1 1
+1.2 0.3                          ! rho_s/rho_f, Poisson ratio
+20000 0.1                        ! E/(rho_f Uref^2), D/Lref
+0 0
+0 0 0                            ! root on the lower wall
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+ENDSolidBody
+MagneticDipole
+100 1 0 0                        ! magR = M_r B_ref / (rho_f Uref^2), local dir (e1 = axial)
+0 0 0.8660254                    ! B_const / B_ref (cone axis along +z, 30 deg half-angle)
+0.5 0 0                          ! B_cos / B_ref
+0 0.5 0                          ! B_sin / B_ref
+0.002 0 0 0 0                    ! B_freq, phase_deg, [phase_grad_deg(1:3)]
+ENDMagneticDipole
+ProbingFluid
+1 1
+1 0 5
+ProbingSolid
+3
+1
+81
+161
+ENDProbing
