@@ -89,7 +89,7 @@ module SolidBody
         real(8):: dampK,dampM,magR,mag_dir(3),mag_b0(3),mag_bc(3),mag_bs(3),mag_freq,mag_phase_deg,phase_grad_deg(3)
         integer:: isKB
         logical:: has_mag
-        integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment
+        integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment,ntok
         character(LEN=40) :: t_FEmeshName,keywordstr
         integer:: t_iBodyModel,t_iBodyType,t_isMotionGiven(6)
         real(8):: t_denR,t_psR,t_EmR,t_tcR,t_St
@@ -145,6 +145,8 @@ module SolidBody
         do ifishGroup = 1,m_nGroup
             call readNextData(111, buffer)
             read(buffer,*)    m_fishNum(ifishGroup+1),m_numX(ifishGroup),m_numY(ifishGroup),m_numZ(ifishGroup)
+            if (m_numX(ifishGroup) < 1 .or. m_numY(ifishGroup) < 1 .or. m_numZ(ifishGroup) < 1) &
+                error stop 'SolidBody array dimensions numX, numY, numZ must all be >= 1'
             call readNextData(111, buffer)
             read(buffer,*)    t_FEmeshName
             call readNextData(111, buffer)
@@ -211,9 +213,9 @@ module SolidBody
                 AoAPhi(1:3,iFish)  = t_AoAPhi(1:3)
                 ! calculate the initial location for each fish
                 order3 = iFish - order1
-                lineX  = mod(order3,m_numX(ifishGroup))
-                lineY  = (order3 - lineX)/m_numX(ifishGroup)
-                lineZ  = (order3 - mod(order3,m_numX(ifishGroup)*m_numY(ifishGroup)))/m_numX(ifishGroup)*m_numY(ifishGroup)
+                lineX  = mod(order3, m_numX(ifishGroup))
+                lineY  = mod(order3 / m_numX(ifishGroup), m_numY(ifishGroup))
+                lineZ  = order3 / (m_numX(ifishGroup) * m_numY(ifishGroup))
                 m_XYZo(1,iFish) = firstXYZ(1) + deltaXYZ(1) * lineX
                 m_XYZo(2,iFish) = firstXYZ(2) + deltaXYZ(2) * lineY
                 m_XYZo(3,iFish) = firstXYZ(3) + deltaXYZ(3) * lineZ
@@ -253,26 +255,40 @@ module SolidBody
             if (comment > 0) buffer(comment:) = ' '
             if (len_trim(buffer) == 0) error stop 'Empty MagneticDipole strength line'
             mag_dir = [1.d0, 0.d0, 0.d0]
-            read(buffer, *, iostat=ios) magR, mag_dir(1:3)
-            if (ios > 0 .or. magR < 0.d0) error stop 'Invalid MagneticDipole line 1: expected magR>=0 [mx my mz]'
+            ntok = count_tokens(buffer)
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) magR
+            elseif (ntok == 4) then
+                read(buffer, *, iostat=ios) magR, mag_dir(1:3)
+            else
+                error stop 'Invalid MagneticDipole line 1: expected 1 value (magR) or 4 values (magR mx my mz)'
+            endif
+            if (ios /= 0 .or. magR < 0.d0) &
+                error stop 'Invalid MagneticDipole line 1: expected 1 value (magR) or 4 values (magR mx my mz)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
             if (comment > 0) buffer(comment:) = ' '
+            if (count_tokens(buffer) /= 3) &
+                error stop 'Invalid MagneticDipole line 2: expected 3 values b_const(1:3)'
             read(buffer, *, iostat=ios) mag_b0(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 2: expected b_const(1:3)'
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 2: expected 3 values b_const(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
             if (comment > 0) buffer(comment:) = ' '
+            if (count_tokens(buffer) /= 3) &
+                error stop 'Invalid MagneticDipole line 3: expected 3 values b_cos(1:3)'
             read(buffer, *, iostat=ios) mag_bc(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 3: expected b_cos(1:3)'
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 3: expected 3 values b_cos(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
             if (comment > 0) buffer(comment:) = ' '
+            if (count_tokens(buffer) /= 3) &
+                error stop 'Invalid MagneticDipole line 4: expected 3 values b_sin(1:3)'
             read(buffer, *, iostat=ios) mag_bs(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 4: expected b_sin(1:3)'
+            if (ios /= 0) error stop 'Invalid MagneticDipole line 4: expected 3 values b_sin(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
@@ -280,9 +296,16 @@ module SolidBody
             if (len_trim(buffer) == 0) error stop 'Empty MagneticDipole frequency/phase line'
             mag_phase_deg = 0.d0
             phase_grad_deg = 0.d0
-            read(buffer, *, iostat=ios) mag_freq, mag_phase_deg, phase_grad_deg(1:3)
-            if (ios > 0 .or. mag_freq < 0.d0) &
-                error stop 'Invalid MagneticDipole line 5: expected freq>=0 phase_deg [phase_grad_deg(1:3)]'
+            ntok = count_tokens(buffer)
+            if (ntok == 2) then
+                read(buffer, *, iostat=ios) mag_freq, mag_phase_deg
+            elseif (ntok == 5) then
+                read(buffer, *, iostat=ios) mag_freq, mag_phase_deg, phase_grad_deg(1:3)
+            else
+                error stop 'Invalid MagneticDipole line 5: expected 2 values (freq phase_deg) or 5 values (freq phase_deg gx gy gz)'
+            endif
+            if (ios /= 0 .or. mag_freq < 0.d0) &
+                error stop 'Invalid MagneticDipole line 5: expected 2 values (freq phase_deg) or 5 values (freq phase_deg gx gy gz)'
 
             if (m_nFish > 0) then
                 do iFish = 1, m_nFish
@@ -579,7 +602,8 @@ module SolidBody
         implicit none
         character(len=40):: filename
         character(len=4):: IDstr
-        integer:: iFish
+        integer:: iFish, iND
+        real(8):: mag_m_free(3), mag_m_all(3), mag_m_node(3)
         open(111,file=filename,position='append')
         do iFish=1,m_nFish
             write(IDstr,'(I4.4)')iFish
@@ -596,9 +620,17 @@ module SolidBody
                 if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) &
                     write(111,'(A,ES18.10)') 'VFIFE maximum structural substep = ', VBodies(iFish)%rbm%vfife%max_step
                 if (VBodies(iFish)%rbm%mag%active) then
+                    mag_m_free = 0.d0
+                    mag_m_all = 0.d0
+                    do iND = 1, VBodies(iFish)%rbm%nND
+                        mag_m_node = matmul(VBodies(iFish)%rbm%triad_nn(:,:,iND), VBodies(iFish)%rbm%mag%moment_local(iND,:))
+                        mag_m_all = mag_m_all + mag_m_node
+                        if (iND >= 2) mag_m_free = mag_m_free + mag_m_node
+                    enddo
                     write(111,'(A,ES18.10)') 'Magnetic dipole magR   = ', VBodies(iFish)%rbm%magR
                     write(111,'(A,3ES16.8)') 'Magnetic local dir     = ', VBodies(iFish)%rbm%mag_dir
-                    write(111,'(A,3ES16.8)') 'Magnetic init global m = ', sum(VBodies(iFish)%rbm%mag%moment_local(2:,:), dim=1)
+                    write(111,'(A,3ES16.8)') 'Magnetic init global m*Bref (free) = ', mag_m_free
+                    write(111,'(A,3ES16.8)') 'Magnetic init global m*Bref (all)  = ', mag_m_all
                     write(111,'(A,3ES16.8)') 'Magnetic B_const       = ', VBodies(iFish)%rbm%mag%b_const
                     write(111,'(A,3ES16.8)') 'Magnetic B_cos         = ', VBodies(iFish)%rbm%mag%b_cos
                     write(111,'(A,3ES16.8)') 'Magnetic B_sin         = ', VBodies(iFish)%rbm%mag%b_sin
@@ -1728,5 +1760,26 @@ module SolidBody
             !write(idfile, '(10E20.10)') this%rbm%TTTnxt(3,1),this%rbm%TTTnxt(3,2),this%rbm%TTTnxt(3,3)
         endif
     end subroutine SurfaceWrite_body_
+
+    pure integer function count_tokens(line)
+        implicit none
+        character(len=*), intent(in) :: line
+        integer :: i, n
+        logical :: in_token
+        character(len=1) :: ch
+
+        count_tokens = 0
+        in_token = .false.
+        n = len_trim(line)
+        do i = 1, n
+            ch = line(i:i)
+            if (ch == ' ' .or. ch == achar(9) .or. ch == achar(13) .or. ch == ',') then
+                in_token = .false.
+            else if (.not. in_token) then
+                count_tokens = count_tokens + 1
+                in_token = .true.
+            endif
+        enddo
+    end function count_tokens
 
 end module SolidBody

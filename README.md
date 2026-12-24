@@ -43,9 +43,9 @@ CMP = gcc# intel,gcc
 
 ## Circular VFIFE cantilever
 
-Set the body model/type line in `SolidBody` to `3 2` for a flexible circular rod. Use `1 2` for a fixed rigid cylinder with the same IBM surface. The original `2 0` flexible centreline rod and `1 0` fixed centreline rod remain available. The circular options require a straight `Frame3D` chain ordered from the fully clamped root to the free tip. Specify `Lref` explicitly, set `isKB=0`, and enter `rho_s/rho_f`, Poisson's ratio, `E/(rho_f Uref²)` and `D/Lref` in the existing material lines. The root has zero prescribed translation and rotation rates and amplitudes. A static initial orientation is supported.
+Set the body model/type line in `SolidBody` to `3 2` for a flexible circular rod. Use `1 2` for a fixed rigid cylinder with the same IBM surface. The legacy implicit FEM model (`2`) has been removed; only the rigid body (`1`) and circular VFIFE (`3`) models remain. The circular options require a straight `Frame3D` chain ordered from the fully clamped root to the free tip. Specify `Lref` explicitly, set `isKB=0`, and enter `rho_s/rho_f`, Poisson's ratio, `E/(rho_f Uref²)` and `D/Lref` in the existing material lines. The root has zero prescribed translation and rotation rates and amplitudes. A static initial orientation is supported.
 
-- **Centreline.** The elastic Fortran beam follows the VFIFE point equations with virtual rigid-motion removal at each element. It uses a circular Euler–Bernoulli section, lumped nodal mass and rotary inertia, and explicit integration with automatic structural substeps. `dampM` is the mass-proportional damping rate, and `dampK` sets the corotated Kelvin–Voigt stiffness-proportional damping time scale in VFIFE. The Newmark settings apply to the legacy FEM solver.
+- **Centreline.** The elastic Fortran beam follows the VFIFE point equations with virtual rigid-motion removal at each element. It uses a circular Euler–Bernoulli section, lumped nodal mass and rotary inertia, and explicit integration with automatic structural substeps. `dampM` is the mass-proportional damping rate, and `dampK` sets the corotated Kelvin–Voigt stiffness-proportional damping time scale in VFIFE.
 - **Fluid surface.** One ring of IBM markers is attached to each structural node. Each ring is normal to the current centreline tangent and inherits the beam's twist. The clamped root ring uses the prescribed root director. The differentiated marker motion and its transpose transfer velocity, force and moment between grids. A body stays on one Eulerian carrier block. Allow room for the four-point IBM kernel and expected deflection when setting block boundaries.
 - **Marker counts.** `3 2` defaults to 256 points per ring and 8 annular bands on the free-end cap. `3 2 256 0` omits the cap. The fourth entry specifies the number of annular bands, with four times its square in equal-area cap markers. The wall-mounted root has no cap. `DatBodySpan` writes the cylindrical side surface and the cap markers. `check.dat` records their counts and the structural timestep limit. The run log prints the IBM iteration count and the residual mean and maximum slip after the correction.
 
@@ -334,11 +334,13 @@ $PBS_WDIR/$PBS_ENAME
 
   14. *isMotionGiven* : Degrees of freedom in six directions
 
-  15. *denR(iFish)* : Density ratio $(rho_b * h / rho_f * L)$, where $L$ is the virtual plate thickness
+  15. *denR(iFish)* : Density ratio. For circular VFIFE rods (`iBodyType = 2`), `denR` is the bulk density ratio $\rho_s/\rho_f$. For non-circular bodies, it is $(rho_b * h / rho_f * L)$, where $L$ is the virtual plate thickness.
 
   16. *psR(iFish)* : Poisson ratio
 
-  17. *Freq(iFish)* : The flapping frequence for flexible bodies
+  17. *EmR(iFish), tcR(iFish)* : Required line. For circular VFIFE rods (`iBodyType = 2`), `EmR` is $E/(\rho_f U_{\mathrm{ref}}^2)$ and `tcR` is $D/L_{\mathrm{ref}}$; these values overwrite the material properties read from `cilia.dat`.
+
+  18. *Freq(iFish), St(iFish)* : The flapping frequency and Strouhal number for flexible/prescribed bodies
 
   18. *firstXYZ* : The initial position of the first point of the bodies
 
@@ -358,13 +360,13 @@ $PBS_WDIR/$PBS_ENAME
 
   Add this optional section anywhere in `inFlow.dat` to attach a body-fixed hard-magnetic dipole moment $\mathbf{m}_i = M_r V_i\,\mathbf{R}_i\hat{\mathbf{m}}^{\mathrm{loc}}$ to every VFIFE node (using the same half-element volume allocation as lumped mass, $V_i=\sum_{e\ni i}\frac12 A L_e$). Magnetic torques $\boldsymbol{\tau}_i=\mathbf{m}_i\times\mathbf{B}(t)$ are evaluated inside every VFIFE structural substep and stored separately in `magful` without altering hydrodynamic `extful`.
 
-  1. *magR* *[mx my mz]* : Dimensionless magnetic torque density ratio $\mathrm{magR} = M_r B_{\mathrm{ref}}/(\rho_f U_{\mathrm{ref}}^2)$ and optional magnetization unit direction in the local material frame (`e1` = root-to-tip axis, defaults to `1 0 0`). The magneto-elastic number is $\Lambda = 16(L/D)^2\,\mathrm{magR}/\mathrm{EmR}$.
-  2. *b_const(1:3)* : Dimensionless constant field $\mathbf{B}_0/B_{\mathrm{ref}}$.
-  3. *b_cos(1:3)* : Dimensionless cosine component $\mathbf{B}_c/B_{\mathrm{ref}}$.
-  4. *b_sin(1:3)* : Dimensionless sine component $\mathbf{B}_s/B_{\mathrm{ref}}$.
-  5. *mag_freq, mag_phase_deg* *[phase_grad_deg(1:3)]* : Field frequency $f_B$ (in solver time units), initial phase in degrees, and optional spatial phase gradient (deg per unit length) for metachronal waves across cilia arrays.
+  1. *magR* *[mx my mz]* : Dimensionless magnetic torque density ratio $\mathrm{magR} = M_r B_{\mathrm{ref}}/(\rho_f U_{\mathrm{ref}}^2)$ and optional magnetization unit direction in the local material frame (`e1` = root-to-tip axis, defaults to `1 0 0`). The magneto-elastic number is $\Lambda = 16(L/D)^2\,\mathrm{magR}/\mathrm{EmR}$. Line 1 strictly accepts **1** value (`magR`) or **4** values (`magR mx my mz`).
+  2. *b_const(1:3)* : Dimensionless constant field $\mathbf{B}_0/B_{\mathrm{ref}}$ (strictly **3** values).
+  3. *b_cos(1:3)* : Dimensionless cosine component $\mathbf{B}_c/B_{\mathrm{ref}}$ (strictly **3** values).
+  4. *b_sin(1:3)* : Dimensionless sine component $\mathbf{B}_s/B_{\mathrm{ref}}$ (strictly **3** values).
+  5. *mag_freq, mag_phase_deg* *[phase_grad_deg(1:3)]* : Field frequency $f_B$ (in solver time units), initial phase in degrees, and optional spatial phase gradient (deg per unit length) for metachronal waves across cilia arrays. Line 5 strictly accepts **2** values (`mag_freq mag_phase_deg`) or **5** values (`mag_freq mag_phase_deg gx gy gz`).
 
-  The applied field is $\tilde{\mathbf{B}}(t)=\mathbf{b}_0+\mathbf{b}_c\cos(2\pi f_B t+\phi_B)+\mathbf{b}_s\sin(2\pi f_B t+\phi_B)$, covering static, oscillating, planar rotating, and 3D tilted conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$.
+  The applied field is $\tilde{\mathbf{B}}(t)=\mathbf{b}_0+\mathbf{b}_c\cos(2\pi f_B t+\phi_B)+\mathbf{b}_s\sin(2\pi f_B t+\phi_B)$, covering static, oscillating, planar rotating, and 3D conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$. Because changing `mag_freq` under those modes also rescales $U_{\mathrm{ref}}$, $\nu = U_{\mathrm{ref}}L_{\mathrm{ref}}/\mathrm{Re}$, $E = \mathrm{EmR}\,\rho_f U_{\mathrm{ref}}^2$, and $M_r B_{\mathrm{ref}} = \mathrm{magR}\,\rho_f U_{\mathrm{ref}}^2$, use a prescribed `UrefType` (e.g., `8`) and `TrefType` (e.g., `2` or `0`) when performing a frequency sweep at fixed material properties and field strength. Note that clamped root node `1` is assigned half of the first element's magnetic moment volume (included in the `check.dat` `(all)` line), while dynamic torque and magnetic potential energy evaluations sum over free nodes `2..nND`.
 
 - **ProbingFluid**
 

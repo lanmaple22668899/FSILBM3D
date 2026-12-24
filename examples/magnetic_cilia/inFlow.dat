@@ -1,4 +1,4 @@
-# Local 3D hard-magnetic cilia IBM-VFIFE example (quiescent fluid, tilted conical rotating field).
+# Local 3D hard-magnetic cilia IBM-VFIFE example (quiescent fluid, conical rotating field (vertical axis, 30 deg half-angle)).
 # D=1, L=10, f_B=0.002 -> Uref=L*f_B=0.02, Tref=1/f_B=500, Re=20 -> nu=0.01, tau=0.98.
 # Lambda = 16*(L/D)^2*(magR/EmR) = 16*100*(100/20000) = 8.0.
 Parallel

@@ -51,8 +51,13 @@ test-vfife: $(COREOBJ) $(COBJ)
 	mkdir -p build-tests
 	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
 	$(FC) $(FFLAGS) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(COBJ)
+	$(FC) $(FFLAGS) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ) $(COBJ)
 	./build-tests/test_vfife_beam
 	cd examples/circular_vfife && OMP_NUM_THREADS=2 ../../build-tests/test_cylinder_ibm
+	./build-tests/test_magnetic_fixes array
+	./build-tests/test_magnetic_fixes check
+	./build-tests/test_magnetic_fixes shorthand
+	./build-tests/test_magnetic_fixes blktime
 
 FSILBM3D : $(OBJ) $(COBJ) #$(CPPOBJ)
 	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(COBJ)
