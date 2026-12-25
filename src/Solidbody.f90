@@ -10,15 +10,23 @@ module SolidBody
     real(8):: m_dtolLBM,m_IBPenaltyAlpha,m_denIn,m_uvwIn(3),m_Aref,m_Eref,m_Fref,m_Lref,m_Pref,m_Tref,m_Uref
     integer:: m_boundaryConditions(1:6)
     integer, parameter :: BodyTypeCylinder = 2, DefaultRingPoints = 256, DefaultCapBands = 8
+    integer, parameter :: DefaultSensorRings = 8, DefaultSensorAzimuth = 256
     integer, allocatable :: m_numX(:),m_numY(:),m_numZ(:),m_fishNum(:)
     real(8), allocatable :: m_XYZo(:,:)
+    ! Passive 3-axis magnetic sensor readout (zero feedback to fluid/structure)
+    logical :: m_magSensorActive = .false.
+    integer :: m_magSensorMode = 2, m_magSensorRings = DefaultSensorRings, m_magSensorAzimuth = DefaultSensorAzimuth
+    integer :: m_nMagSensors = 0
+    real(8) :: m_magSensorScale = 1.d0, m_magSensorDir(3) = [1.d0, 0.d0, 0.d0]
+    real(8), allocatable :: m_magSensorPos(:,:), m_magSensorAxes(:,:,:), m_magSensorBase(:,:)
     ! nFish     number of bodies
     ! ntolLBM maximum number of iterations for IB force calculation
     ! dtolIBM   tolerance for IB force calculation
     ! Pbeta     coefficient in penalty force calculation
     public :: VBodies,read_solid_files,allocate_solid_memory,Initialise_solid_bodies,Write_solid_v_bodies,FSInteraction_force, &
               SyncSubstepImpedanceForce,Calculate_Solid_params,Solver,Write_solid_cont,Read_solid_cont,write_solid_field, &
-              Write_solid_Check, write_solid_Information,calculate_reference_params,set_solidbody_parameters
+              Write_solid_Check, write_solid_Information,calculate_reference_params,set_solidbody_parameters, &
+              write_magnetic_sensor_titles, write_magnetic_sensors
     type :: VirtualBody
         type(BeamSolver):: rbm
         ! vitural body in which fluid ID
@@ -87,8 +95,9 @@ module SolidBody
         character(LEN=*),intent(in):: filename
         character(LEN=256):: buffer
         real(8):: dampK,dampM,magR,mag_dir(3),mag_b0(3),mag_bc(3),mag_bs(3),mag_freq,mag_phase_deg,phase_grad_deg(3)
-        integer:: isKB
-        logical:: has_mag
+        real(8):: s_scale, s_dir(3), s_pos(3), s_axes(3,3), col_len
+        integer:: isKB, s_idx, col_idx
+        logical:: has_mag, has_sensor
         integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment,ntok
         character(LEN=40) :: t_FEmeshName,keywordstr
         integer:: t_iBodyModel,t_iBodyType,t_isMotionGiven(6)
@@ -247,6 +256,7 @@ module SolidBody
                 AoAo(1:3,iFish),AoAAmpl(1:3,iFish),AoAPhi(1:3,iFish))
         enddo
         ! Optional MagneticDipole section (uniformly magnetized hard-magnetic VFIFE cilia)
+        mag_dir = [1.d0, 0.d0, 0.d0]
         open(unit=111, file=filename, status='old', action='read')
         call found_optional_keyword(111, 'MagneticDipole', has_mag)
         if (has_mag) then
@@ -315,6 +325,96 @@ module SolidBody
                     endif
                 enddo
             endif
+        endif
+        ! Optional MagneticSensor section (passive 3-axis dipole-field readout: mode 1 = point, 2 = section rings)
+        m_magSensorActive = .false.
+        m_nMagSensors = 0
+        m_magSensorMode = 2
+        m_magSensorRings = DefaultSensorRings
+        m_magSensorAzimuth = DefaultSensorAzimuth
+        m_magSensorScale = 1.d0
+        m_magSensorDir = [1.d0, 0.d0, 0.d0]
+        if (allocated(m_magSensorPos)) deallocate(m_magSensorPos, m_magSensorAxes, m_magSensorBase)
+        call found_optional_keyword(111, 'MagneticSensor', has_sensor)
+        if (has_sensor) then
+            if (m_nFish <= 0 .or. .not. any(VBodies(:)%rbm%circular_section)) &
+                error stop 'MagneticSensor requires at least one circular VFIFE/cylinder body'
+            ! Line 1: sensor_mode [n_rings n_azimuth]
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) m_magSensorMode
+                m_magSensorRings = DefaultSensorRings
+                m_magSensorAzimuth = DefaultSensorAzimuth
+            elseif (ntok == 3) then
+                read(buffer, *, iostat=ios) m_magSensorMode, m_magSensorRings, m_magSensorAzimuth
+            else
+                error stop 'Invalid MagneticSensor line 1: expected 1 value (mode) or 3 values (mode n_rings n_azimuth)'
+            endif
+            if (ios /= 0 .or. (m_magSensorMode /= 1 .and. m_magSensorMode /= 2)) &
+                error stop 'Invalid MagneticSensor mode: expected 1 (point) or 2 (section rings)'
+            if (m_magSensorRings < 1 .or. m_magSensorAzimuth < 3) &
+                error stop 'Invalid MagneticSensor discretization: require n_rings >= 1 and n_azimuth >= 3'
+
+            ! Line 2: b_scale [mx my mz] (1.0 -> B/(mu0*Mr); Br in Tesla -> physical B in Tesla)
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            s_dir = mag_dir
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) s_scale
+            elseif (ntok == 4) then
+                read(buffer, *, iostat=ios) s_scale, s_dir(1:3)
+            else
+                error stop 'Invalid MagneticSensor line 2: expected 1 value (b_scale) or 4 values (b_scale mx my mz)'
+            endif
+            if (ios /= 0 .or. s_scale <= 0.d0) &
+                error stop 'Invalid MagneticSensor line 2: require b_scale > 0'
+            col_len = vector_length(s_dir)
+            if (col_len <= 1.d-12) error stop 'MagneticSensor requires a nonzero magnetization direction'
+            m_magSensorScale = s_scale
+            m_magSensorDir = s_dir / col_len
+
+            ! Line 3: n_sensors
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            if (count_tokens(buffer) /= 1) error stop 'Invalid MagneticSensor line 3: expected 1 integer (n_sensors)'
+            read(buffer, *, iostat=ios) m_nMagSensors
+            if (ios /= 0 .or. m_nMagSensors < 1) error stop 'Invalid MagneticSensor count: require n_sensors >= 1'
+
+            allocate(m_magSensorPos(3, m_nMagSensors), m_magSensorAxes(3, 3, m_nMagSensors), m_magSensorBase(3, m_nMagSensors))
+            m_magSensorBase = 0.d0
+            do s_idx = 1, m_nMagSensors
+                call readNextData(111, buffer)
+                comment = index(buffer, '!')
+                if (comment > 0) buffer(comment:) = ' '
+                ntok = count_tokens(buffer)
+                s_axes = reshape([1.d0,0.d0,0.d0, 0.d0,1.d0,0.d0, 0.d0,0.d0,1.d0], [3,3])
+                if (ntok == 3) then
+                    read(buffer, *, iostat=ios) s_pos(1:3)
+                elseif (ntok == 12) then
+                    read(buffer, *, iostat=ios) s_pos(1:3), s_axes(1:3,1), s_axes(1:3,2), s_axes(1:3,3)
+                else
+                    error stop 'Invalid MagneticSensor entry: expected 3 values (x y z) or 12 values (pos + 3 axis vectors)'
+                endif
+                if (ios /= 0) error stop 'Failed to parse MagneticSensor position/orientation line'
+                do col_idx = 1, 3
+                    col_len = vector_length(s_axes(:,col_idx))
+                    if (col_len <= 1.d-12) error stop 'MagneticSensor axis vector must be nonzero'
+                    s_axes(:,col_idx) = s_axes(:,col_idx) / col_len
+                enddo
+                if (abs(dot_product(s_axes(:,1), s_axes(:,2))) > 1.d-6 .or. &
+                    abs(dot_product(s_axes(:,1), s_axes(:,3))) > 1.d-6 .or. &
+                    abs(dot_product(s_axes(:,2), s_axes(:,3))) > 1.d-6) &
+                    error stop 'MagneticSensor orientation axes must be mutually orthogonal'
+                m_magSensorPos(:, s_idx) = s_pos
+                m_magSensorAxes(:,:, s_idx) = s_axes
+            enddo
+            m_magSensorActive = .true.
         endif
         close(111)
     end subroutine read_solid_files
@@ -464,11 +564,16 @@ module SolidBody
     subroutine Initialise_solid_bodies(time,g)
         implicit none
         real(8),intent(in):: time,g(3)
-        integer :: iFish
+        integer :: iFish, s
         do iFish = 1,m_nFish
             call VBodies(iFish)%rbm%Initialise(time,g)
             call VBodies(iFish)%Initialise()
         enddo
+        if (m_magSensorActive) then
+            do s = 1, m_nMagSensors
+                call evaluate_all_rods_sensor(s, m_magSensorBase(:,s))
+            enddo
+        endif
     end subroutine Initialise_solid_bodies
 
     subroutine Initialise_(this)
@@ -638,6 +743,21 @@ module SolidBody
                 endif
             endif
         enddo
+        if (m_magSensorActive) then
+            write(111,'(A)') '----------------------------- MagneticSensor -------------------------------'
+            if (m_magSensorMode == 1) then
+                write(111,'(A)') 'Sensor dipole mode       = 1 (point: lumped at centerline nodes)'
+            else
+                write(111,'(A,I0,A,I0,A)') 'Sensor dipole mode       = 2 (section rings: ', &
+                    m_magSensorRings, ' rings x ', m_magSensorAzimuth, ' pts/ring)'
+            endif
+            write(111,'(A,ES18.10)') 'Sensor B_scale           = ', m_magSensorScale
+            write(111,'(A,3ES16.8)') 'Sensor local mag dir     = ', m_magSensorDir
+            do iND = 1, m_nMagSensors
+                write(111,'(A,I3.3,A,3ES14.6,A,3ES14.6)') 'Sensor ', iND, ' pos = ', m_magSensorPos(:,iND), &
+                    ' | B_base = ', m_magSensorBase(:,iND)
+            enddo
+        endif
         write(111,'(A      )')'===================================================================='
         close(111)
     end subroutine
@@ -704,7 +824,61 @@ module SolidBody
                 call VBodies(iFish)%rbm%write_solid_probes(groupNum,m_XYZo(1:3,iFish),solidProbingNum,solidProbingNode(1:solidProbingNum),m_Lref,m_Uref,m_Aref)
             enddo
         enddo
+        if (m_magSensorActive) call write_magnetic_sensors(time)
     end subroutine
+
+    subroutine evaluate_all_rods_sensor(sensor_idx, b_total)
+        implicit none
+        integer, intent(in) :: sensor_idx
+        real(8), intent(out) :: b_total(3)
+        real(8) :: b_part(3)
+        integer :: iFish
+
+        b_total = 0.d0
+        do iFish = 1, m_nFish
+            if (.not. VBodies(iFish)%rbm%circular_section) cycle
+            call VBodies(iFish)%rbm%vfife%evaluate_sensor_field( &
+                VBodies(iFish)%rbm%xyzful, VBodies(iFish)%rbm%triad_nn, &
+                m_magSensorScale, m_magSensorDir, &
+                m_magSensorMode, m_magSensorRings, m_magSensorAzimuth, &
+                m_magSensorPos(:,sensor_idx), m_magSensorAxes(:,:,sensor_idx), b_part)
+            b_total = b_total + b_part
+        enddo
+    end subroutine evaluate_all_rods_sensor
+
+    subroutine write_magnetic_sensor_titles(isConCmpt)
+        implicit none
+        integer, intent(in) :: isConCmpt
+        integer :: s, idfile
+        character(len=3) :: snum
+
+        if (.not. m_magSensorActive .or. isConCmpt /= 0) return
+        do s = 1, m_nMagSensors
+            write(snum, '(I3.3)') s
+            open(newunit=idfile, file='./DatInfo/MagneticSensor_'//trim(snum)//'.dat', status='replace', action='write')
+            write(idfile, '(A)') 'VARIABLES = "t"  "Bx"  "By"  "Bz"  "dBx"  "dBy"  "dBz"'
+            write(idfile, '(7ES22.12)') 0.d0, m_magSensorBase(1:3,s), 0.d0, 0.d0, 0.d0
+            close(idfile)
+        enddo
+    end subroutine write_magnetic_sensor_titles
+
+    subroutine write_magnetic_sensors(time)
+        implicit none
+        real(8), intent(in) :: time
+        real(8) :: b_cur(3), b_diff(3)
+        integer :: s, idfile
+        character(len=3) :: snum
+
+        if (.not. m_magSensorActive) return
+        do s = 1, m_nMagSensors
+            call evaluate_all_rods_sensor(s, b_cur)
+            b_diff = b_cur - m_magSensorBase(:,s)
+            write(snum, '(I3.3)') s
+            open(newunit=idfile, file='./DatInfo/MagneticSensor_'//trim(snum)//'.dat', position='append', action='write')
+            write(idfile, '(7ES22.12)') time / m_Tref, b_cur(1:3), b_diff(1:3)
+            close(idfile)
+        enddo
+    end subroutine write_magnetic_sensors
 
     subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
         implicit none

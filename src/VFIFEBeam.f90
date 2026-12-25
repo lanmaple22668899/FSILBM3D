@@ -7,7 +7,8 @@ module VFIFEBeam
     implicit none
     private
     public :: CircularBeam, SubstepImpedance, MagneticDipole, cross_product, vector_length, &
-              make_frame, orthonormalise_frame, rotation_vector, magnetic_field_at, evaluate_magnetic_loads
+              make_frame, orthonormalise_frame, rotation_vector, magnetic_field_at, evaluate_magnetic_loads, &
+              concentric_ring_weights, evaluate_rod_sensor_field
 
     type :: CircularBeam
         real(8) :: area, second_moment, young, shear, density, max_step, largest_eigen
@@ -17,6 +18,7 @@ module VFIFEBeam
         procedure :: initialise_magnetic
         procedure :: internal_loads
         procedure :: advance
+        procedure :: evaluate_sensor_field => evaluate_rod_sensor_field
     end type CircularBeam
 
     type :: MagneticDipole
@@ -381,6 +383,134 @@ contains
         endif
         if (present(mag_energy)) mag_energy = pot
     end subroutine evaluate_magnetic_loads
+
+    pure subroutine concentric_ring_weights(n_rings, weights)
+        integer, intent(in) :: n_rings
+        real(8), intent(out) :: weights(n_rings)
+        real(8) :: q2
+        integer :: k
+
+        if (n_rings <= 1) then
+            weights(1) = 1.d0
+            return
+        endif
+        q2 = dble(n_rings)**2
+        weights(1) = 9.d0 / (4.d0 * q2)
+        do k = 2, n_rings - 1
+            weights(k) = 2.d0 * dble(k) / q2
+        enddo
+        weights(n_rings) = (4.d0 * dble(n_rings) - 1.d0) / (4.d0 * q2)
+    end subroutine concentric_ring_weights
+
+    subroutine evaluate_rod_sensor_field(this, position, frame, b_scale, mag_dir_local, mode, n_rings, n_azimuth, &
+                                         sensor_pos, sensor_axes, b_sensor)
+        class(CircularBeam), intent(in) :: this
+        real(8), intent(in) :: position(:,:), frame(:,:,:)
+        real(8), intent(in) :: b_scale, mag_dir_local(3), sensor_pos(3), sensor_axes(3,3)
+        integer, intent(in) :: mode, n_rings, n_azimuth
+        real(8), intent(out) :: b_sensor(3)
+        real(8), parameter :: inv_four_pi = 1.d0 / (4.d0 * acos(-1.d0))
+        real(8), parameter :: two_pi = 2.d0 * acos(-1.d0)
+        real(8) :: mhat(3), dir_len, radius, tol2, min_dist2
+        real(8) :: vol_node(size(position,1)), bx, by, bz
+        real(8) :: m_node(3), rv(3), e2(3), e3(3), u_rad(3), pt(3), mp(3)
+        real(8) :: dist2, inv_r, inv_r3, inv_r5, mdotr, coeff_r, coeff_m, w_frac
+        real(8), allocatable :: weights(:), cos_th(:), sin_th(:)
+        real(8) :: angle, r_k
+        integer :: n, e, i, k, j
+
+        if (.not. allocated(this%length)) error stop 'Call CircularBeam%initialise before evaluate_rod_sensor_field'
+        n = size(this%length) + 1
+        if (size(position,1) /= n .or. size(frame,3) /= n) &
+            error stop 'Array size mismatch in evaluate_rod_sensor_field'
+        if (b_scale < 0.d0) error stop 'Magnetic sensor b_scale must be nonnegative'
+        if (mode /= 1 .and. mode /= 2) error stop 'Magnetic sensor mode must be 1 (point) or 2 (section rings)'
+
+        dir_len = vector_length(mag_dir_local)
+        if (dir_len <= 1.d-12) error stop 'Magnetic sensor requires a nonzero magnetization direction'
+        mhat = mag_dir_local / dir_len
+        radius = sqrt(this%area / acos(-1.d0))
+        tol2 = (1.d-12 * radius)**2
+
+        vol_node = 0.d0
+        do e = 1, n - 1
+            vol_node(e)   = vol_node(e)   + 0.5d0 * this%area * this%length(e)
+            vol_node(e+1) = vol_node(e+1) + 0.5d0 * this%area * this%length(e)
+        enddo
+
+        bx = 0.d0
+        by = 0.d0
+        bz = 0.d0
+        min_dist2 = huge(1.d0)
+
+        if (mode == 1) then
+            ! Mode 1: lumped dipole at each centerline VFIFE node (including root node 1)
+            do i = 1, n
+                m_node = (b_scale * vol_node(i)) * matmul(frame(:,:,i), mhat)
+                rv = sensor_pos - position(i,1:3)
+                dist2 = dot_product(rv, rv)
+                min_dist2 = min(min_dist2, dist2)
+                if (dist2 <= tol2) cycle
+                inv_r = 1.d0 / sqrt(dist2)
+                inv_r3 = inv_r * inv_r * inv_r
+                inv_r5 = inv_r3 * inv_r * inv_r
+                mdotr = dot_product(m_node, rv)
+                coeff_r = 3.d0 * mdotr * inv_r5
+                coeff_m = inv_r3
+                bx = bx + (coeff_r * rv(1) - coeff_m * m_node(1))
+                by = by + (coeff_r * rv(2) - coeff_m * m_node(2))
+                bz = bz + (coeff_r * rv(3) - coeff_m * m_node(3))
+            enddo
+            if (min_dist2 <= tol2) error stop 'Magnetic sensor coincides with a centerline dipole point'
+        else
+            ! Mode 2: centerless concentric rings on each node's material cross-section frame (e2, e3)
+            if (n_rings < 1 .or. n_azimuth < 3) &
+                error stop 'Magnetic sensor section mode requires n_rings >= 1 and n_azimuth >= 3'
+            allocate(weights(n_rings), cos_th(n_azimuth), sin_th(n_azimuth))
+            call concentric_ring_weights(n_rings, weights)
+            do j = 1, n_azimuth
+                angle = two_pi * dble(j - 1) / dble(n_azimuth)
+                cos_th(j) = cos(angle)
+                sin_th(j) = sin(angle)
+            enddo
+
+            !$OMP PARALLEL DO DEFAULT(SHARED) &
+            !$OMP PRIVATE(i, j, k, m_node, e2, e3, u_rad, r_k, pt, rv, dist2, inv_r, inv_r3, inv_r5, w_frac, mp, mdotr, coeff_r, coeff_m) &
+            !$OMP REDUCTION(+:bx, by, bz) REDUCTION(MIN:min_dist2) SCHEDULE(STATIC)
+            do i = 1, n
+                m_node = (b_scale * vol_node(i)) * matmul(frame(:,:,i), mhat)
+                e2 = frame(:,2,i)
+                e3 = frame(:,3,i)
+                do j = 1, n_azimuth
+                    u_rad = cos_th(j) * e2 + sin_th(j) * e3
+                    do k = 1, n_rings
+                        r_k = radius * dble(k) / dble(n_rings)
+                        pt = position(i,1:3) + r_k * u_rad
+                        rv = sensor_pos - pt
+                        dist2 = dot_product(rv, rv)
+                        if (dist2 < min_dist2) min_dist2 = dist2
+                        if (dist2 <= tol2) cycle
+                        w_frac = weights(k) / dble(n_azimuth)
+                        mp = w_frac * m_node
+                        inv_r = 1.d0 / sqrt(dist2)
+                        inv_r3 = inv_r * inv_r * inv_r
+                        inv_r5 = inv_r3 * inv_r * inv_r
+                        mdotr = dot_product(mp, rv)
+                        coeff_r = 3.d0 * mdotr * inv_r5
+                        coeff_m = inv_r3
+                        bx = bx + (coeff_r * rv(1) - coeff_m * mp(1))
+                        by = by + (coeff_r * rv(2) - coeff_m * mp(2))
+                        bz = bz + (coeff_r * rv(3) - coeff_m * mp(3))
+                    enddo
+                enddo
+            enddo
+            !$OMP END PARALLEL DO
+            deallocate(weights, cos_th, sin_th)
+            if (min_dist2 <= tol2) error stop 'Magnetic sensor coincides with a cross-section dipole point'
+        endif
+
+        b_sensor = matmul(transpose(sensor_axes), inv_four_pi * [bx, by, bz])
+    end subroutine evaluate_rod_sensor_field
 
     pure subroutine evaluate_substep_impedance(imp, velocity, imp_load)
         type(SubstepImpedance), intent(in) :: imp

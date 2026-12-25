@@ -369,6 +369,19 @@ $PBS_WDIR/$PBS_ENAME
 
   This covers static, oscillating, planar rotating, and 3D conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$. Because changing `mag_freq` under those modes also rescales $U_{\mathrm{ref}}$, $\nu = U_{\mathrm{ref}}L_{\mathrm{ref}}/\mathrm{Re}$, $E = \mathrm{EmR} \cdot \rho_f U_{\mathrm{ref}}^2$, and $M_r B_{\mathrm{ref}} = \mathrm{magR} \cdot \rho_f U_{\mathrm{ref}}^2$, use a prescribed `UrefType` (e.g., `8`) and `TrefType` (e.g., `2` or `0`) when performing a frequency sweep at fixed material properties and field strength. Note that clamped root node `1` is assigned half of the first element's magnetic moment volume (included in the `check.dat` `(all)` line), while dynamic torque and magnetic potential energy evaluations sum over free nodes `2..nND`.
 
+- **MagneticSensor** *(optional, passive 3-axis dipole-field readout with zero feedback to fluid/structure)*
+
+  Add this optional section anywhere in `inFlow.dat` to evaluate the magnetic field produced by uniformly magnetized circular VFIFE rods at one or more 3-axis sensors. It can be enabled with or without `MagneticDipole` (supporting both active magnetic actuation and passive flow-sensing runs).
+
+  1. *mode* *[n_rings n_azimuth]* : Dipole source discretization mode (strictly **1** or **3** integers):
+     - `1` : **Point mode** — lump each node's magnetic moment $\mathbf{m_i}$ at its centerline VFIFE node (`1..nND`, including root node `1`).
+     - `2` : **Cross-section ring mode** — distribute each node's $\mathbf{m_i}$ onto `n_rings` centerless concentric rings with `n_azimuth` points per ring (defaults to `8 256`) using area weights $w_1 = 9/(4q^2)$, $w_k = 2k/q^2$ ($2 \le k < q$), $w_q = (4q-1)/(4q^2)$. Rings are constructed directly from the current `xyzful` and orthogonal material frame `triad_nn(:,2:3,:)` so positions and orientations are always strictly synchronized without IBM lag.
+  2. *b_scale* *[mx my mz]* : Field scale factor $\mu_0 M_r$ (strictly **1** or **4** reals; use `1.0` for dimensionless $\mathbf{B}/(\mu_0 M_r)$ or physical $B_r$ in tesla to output tesla directly), plus optional local magnetization direction (inherits `MagneticDipole`'s direction if present, otherwise `1 0 0`).
+  3. *n_sensors* : Number of sensors (strictly **1** positive integer).
+  4. *sensor entries* (`n_sensors` lines) : Strictly **3** values `x y z` (sensor axes aligned with global X, Y, Z) or **12** values `x y z s1x s1y s1z s2x s2y s2z s3x s3y s3z` (position plus three mutually orthogonal axis vectors).
+
+  Initial baselines $\mathbf{B_s}(t_0)$ are recorded in `check.dat` at `t=0`, and time histories are written every `timeInfoDelta` to `./DatInfo/MagneticSensor_XXX.dat` with columns `t Bx By Bz dBx dBy dBz` ($\Delta\mathbf{B_s} = \mathbf{B_s}(t) - \mathbf{B_s}(t_0)$). The standalone `solid_driver` supports the same two modes via `sensor_mode`, `sensor_rings`, `sensor_azimuth`, `sensor_Bscale`, `sensor_mag_dir`, `sensor_pos`, `sensor_axes`, and `sensor_file` in `solid.nml`.
+
 - **ProbingFluid**
 
   1. *fluidProbingNum*: The number of data detection points in flow field

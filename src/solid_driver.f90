@@ -19,6 +19,14 @@ program solid_driver
     real(8) :: magR = 0.d0, mag_dir(3) = [1.d0, 0.d0, 0.d0]
     real(8) :: B_const(3) = 0.d0, B_cos(3) = 0.d0, B_sin(3) = 0.d0
     real(8) :: B_freq = 0.d0, B_phase = 0.d0
+    integer :: sensor_mode = 0, sensor_rings = 8, sensor_azimuth = 256
+    real(8) :: sensor_Bscale = 1.d0, sensor_mag_dir(3) = [1.d0, 0.d0, 0.d0]
+    real(8) :: sensor_pos(3) = [0.d0, 0.d0, -0.25d0]
+    real(8) :: sensor_axes(3,3) = reshape([1.d0,0.d0,0.d0, 0.d0,1.d0,0.d0, 0.d0,0.d0,1.d0], [3,3])
+    character(len=128) :: sensor_file = ''
+    real(8) :: b_base(3) = 0.d0, b_cur(3) = 0.d0
+    integer :: sens_unit
+    logical :: write_sens
 
     real(8), parameter :: zeros(3) = 0.d0
     type(BeamSolver) :: beam
@@ -29,7 +37,9 @@ program solid_driver
     namelist /solid_run/ mesh_file, Lref, Uref, denIn, denR, psR, EmR, tcR, &
         dampK, dampM, XYZo, AoAo, dt, nsteps, output_every, gravity, &
         tip_force, tip_moment, uniform_force, uniform_moment, &
-        magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase, history_file, tecplot_file
+        magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase, &
+        sensor_mode, sensor_rings, sensor_azimuth, sensor_Bscale, sensor_mag_dir, &
+        sensor_pos, sensor_axes, sensor_file, history_file, tecplot_file
 
     ! Read optional namelist configuration from CLI argument or default solid.nml.
     call get_command_argument(1, config_file, status=ios)
@@ -85,6 +95,14 @@ program solid_driver
 
     write_hist = (len_trim(history_file) > 0)
     write_tec = (len_trim(tecplot_file) > 0)
+    write_sens = ((sensor_mode == 1 .or. sensor_mode == 2) .and. len_trim(sensor_file) > 0)
+    if (write_sens) then
+        call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
+            sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_base)
+        open(newunit=sens_unit, file=trim(sensor_file), status='replace', action='write')
+        write(sens_unit,'(A)') '# step time Bx By Bz dBx dBy dBz'
+        write(sens_unit,'(I8,1X,7ES22.12)') 0, 0.d0, b_base(1:3), 0.d0, 0.d0, 0.d0
+    endif
     if (write_hist) then
         open(newunit=hist_unit, file=trim(history_file), status='replace', action='write')
         write(hist_unit,'(A)') '# step time tip_x tip_y tip_z tip_vx tip_vy tip_vz ' // &
@@ -113,11 +131,17 @@ program solid_driver
                 call compute_energy(beam, time, e_tot)
             endif
             if (write_tec) call beam%write_solid(Lref, Uref, Aref, Fref, 1, tec_unit)
+            if (write_sens) then
+                call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
+                    sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_cur)
+                write(sens_unit,'(I8,1X,7ES22.12)') step, time, b_cur(1:3), b_cur(1:3) - b_base(1:3)
+            endif
         endif
     enddo
 
     if (write_hist) close(hist_unit)
     if (write_tec) close(tec_unit)
+    if (write_sens) close(sens_unit)
 
     write(*,'(A,I0,A,ES12.4,A,3ES14.6,A,ES14.6)') 'Done: step=', nsteps, ', time=', dble(nsteps)*dt, &
         ', tip=', beam%xyzful(beam%nND,1:3), ', E_total=', e_tot

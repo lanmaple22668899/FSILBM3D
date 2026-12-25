@@ -52,6 +52,7 @@ PROGRAM main
     ! Determine whether to continue calculating and write output informantion titles
     call check_is_continue(step,start_time,flow%isConCmpt) ! read dimensionless time in continue file as the computing start time
     call write_information_titles(m_nGroup)
+    call write_magnetic_sensor_titles(flow%isConCmpt)
     !==================================================================================================
     ! Update the volume forces and calculate the macro quantities
     call update_volume_force_blocks()

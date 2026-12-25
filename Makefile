@@ -52,12 +52,19 @@ test-vfife: $(COREOBJ) $(COBJ)
 	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
 	$(FC) $(FFLAGS) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(COBJ)
 	$(FC) $(FFLAGS) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ) $(COBJ)
+	$(FC) $(FFLAGS) -o build-tests/test_magnetic_sensor tests/test_magnetic_sensor.f90 $(COREOBJ) $(COBJ)
 	./build-tests/test_vfife_beam
 	cd examples/circular_vfife && OMP_NUM_THREADS=2 ../../build-tests/test_cylinder_ibm
 	./build-tests/test_magnetic_fixes array
 	./build-tests/test_magnetic_fixes check
 	./build-tests/test_magnetic_fixes shorthand
 	./build-tests/test_magnetic_fixes blktime
+	rm -rf build-tests/sensor_run && mkdir -p build-tests/sensor_run && cd build-tests/sensor_run && \
+		../test_magnetic_sensor unit && \
+		../test_magnetic_sensor fsi_off && \
+		../test_magnetic_sensor fsi_m1 && \
+		../test_magnetic_sensor fsi_m2 && \
+		../test_magnetic_sensor compare
 
 FSILBM3D : $(OBJ) $(COBJ) #$(CPPOBJ)
 	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(COBJ)
