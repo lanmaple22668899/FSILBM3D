@@ -334,7 +334,7 @@ $PBS_WDIR/$PBS_ENAME
 
   14. *isMotionGiven* : Degrees of freedom in six directions
 
-  15. *denR(iFish)* : Density ratio. For circular VFIFE rods (`iBodyType = 2`), `denR` is the bulk density ratio $\rho_s/\rho_f$. For non-circular bodies, it is $(rho_b * h / rho_f * L)$, where $L$ is the virtual plate thickness.
+  15. *denR(iFish)* : Density ratio. For circular VFIFE rods (`iBodyType = 2`), `denR` is the bulk density ratio $\rho_s/\rho_f$. For non-circular bodies, it is $(\rho_b h)/(\rho_f L)$, where $L$ is the virtual plate thickness.
 
   16. *psR(iFish)* : Poisson ratio
 
@@ -360,13 +360,13 @@ $PBS_WDIR/$PBS_ENAME
 
   Add this optional section anywhere in `inFlow.dat` to attach a body-fixed hard-magnetic dipole moment to every VFIFE node (using the same half-element volume allocation as lumped mass):
 
-  $$
+  ```math
   \mathbf{m}_i = M_r V_i\,\mathbf{R}_i\hat{\mathbf{m}}^{\mathrm{loc}}, \qquad V_i = \sum_{e \ni i} \frac{1}{2} A L_e
-  $$
+  ```
 
   Magnetic torques $\boldsymbol{\tau_i}=\mathbf{m_i}\times\mathbf{B}(t)$ are evaluated inside every VFIFE structural substep and stored separately in `magful` without altering hydrodynamic `extful`.
 
-  1. *magR* *[mx my mz]* : Dimensionless magnetic torque density ratio $\mathrm{magR} = M_r B_{\mathrm{ref}}/(\rho_f U_{\mathrm{ref}}^2)$ and optional magnetization unit direction in the local material frame (`e1` = root-to-tip axis, defaults to `1 0 0`). The magneto-elastic number is $\Lambda = 16(L/D)^2\,\mathrm{magR}/\mathrm{EmR}$. Line 1 strictly accepts **1** value (`magR`) or **4** values (`magR mx my mz`).
+  1. *magR* *[mx my mz]* : Dimensionless magnetic torque density ratio $\mathrm{magR} = M_r B_{\mathrm{ref}}/(\rho_f U_{\mathrm{ref}}^2)$ and optional magnetization unit direction in the local material frame (`e1` = root-to-tip axis, defaults to `1 0 0`). The magneto-elastic number is $\Lambda = 16(L/D)^2 \cdot \mathrm{magR}/\mathrm{EmR}$. Line 1 strictly accepts **1** value (`magR`) or **4** values (`magR mx my mz`).
   2. *b_const(1:3)* : Dimensionless constant field $\mathbf{B_0}/B_{\mathrm{ref}}$ (strictly **3** values).
   3. *b_cos(1:3)* : Dimensionless cosine component $\mathbf{B_c}/B_{\mathrm{ref}}$ (strictly **3** values).
   4. *b_sin(1:3)* : Dimensionless sine component $\mathbf{B_s}/B_{\mathrm{ref}}$ (strictly **3** values).
@@ -374,11 +374,11 @@ $PBS_WDIR/$PBS_ENAME
 
   The applied field is:
 
-  $$
+  ```math
   \tilde{\mathbf{B}}(t) = \mathbf{b}_0 + \mathbf{b}_c\cos(2\pi f_B t + \phi_B) + \mathbf{b}_s\sin(2\pi f_B t + \phi_B)
-  $$
+  ```
 
-  This covers static, oscillating, planar rotating, and 3D conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$. Because changing `mag_freq` under those modes also rescales $U_{\mathrm{ref}}$, $\nu = U_{\mathrm{ref}}L_{\mathrm{ref}}/\mathrm{Re}$, $E = \mathrm{EmR}\,\rho_f U_{\mathrm{ref}}^2$, and $M_r B_{\mathrm{ref}} = \mathrm{magR}\,\rho_f U_{\mathrm{ref}}^2$, use a prescribed `UrefType` (e.g., `8`) and `TrefType` (e.g., `2` or `0`) when performing a frequency sweep at fixed material properties and field strength. Note that clamped root node `1` is assigned half of the first element's magnetic moment volume (included in the `check.dat` `(all)` line), while dynamic torque and magnetic potential energy evaluations sum over free nodes `2..nND`.
+  This covers static, oscillating, planar rotating, and 3D conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$. Because changing `mag_freq` under those modes also rescales $U_{\mathrm{ref}}$, $\nu = U_{\mathrm{ref}}L_{\mathrm{ref}}/\mathrm{Re}$, $E = \mathrm{EmR} \cdot \rho_f U_{\mathrm{ref}}^2$, and $M_r B_{\mathrm{ref}} = \mathrm{magR} \cdot \rho_f U_{\mathrm{ref}}^2$, use a prescribed `UrefType` (e.g., `8`) and `TrefType` (e.g., `2` or `0`) when performing a frequency sweep at fixed material properties and field strength. Note that clamped root node `1` is assigned half of the first element's magnetic moment volume (included in the `check.dat` `(all)` line), while dynamic torque and magnetic potential energy evaluations sum over free nodes `2..nND`.
 
 - **ProbingFluid**
 
@@ -406,7 +406,7 @@ $PBS_WDIR/$PBS_ENAME
 
 1. *power.dat* : The power information of the bodies
    - *Ptot*  : *Px* + *Py* + *Pz*
-   - *Px*,*Py*,*Pz* : Output power calculated by ($force * velcity$)
+   - *Px*,*Py*,*Pz* : Output power calculated by ($\mathrm{force} \cdot \mathrm{velocity}$)
 2. *energy.dat* : The energy of the bodies
    - *E_s* : Streching strain energy
    - *E_b* : Bending strain energy
