@@ -6,9 +6,9 @@
   * [Run solver](#run-solver)
   * [Circular VFIFE cantilever](#circular-vfife-cantilever)
   * [Input file description](#input-file-description)
-  * [Simulation control parameters](#simulation-control-parameters)
-  * [Output file description](#Output-file-description)
-  * [License](#license)
+  * [Simulation parameters description](#simulation-parameters-description)
+  * [Output file description](#output-file-description)
+  * [License](License)
 
 ## Installation
 
@@ -178,7 +178,7 @@ $PBS_WDIR/$PBS_ENAME
 
   3. *timeSimTotal*: Dimensionless total simulation time (time/Tref <= timeSimTotl)
 
-  4. *timeContiDelta*: Dimensionless time interval for writing continue files (continue** in **DatContinue**) which used for continue simulation
+  4. *timeContiDelta*: Dimensionless time interval for writing continue files (`continue*` in **DatContinue**) which used for continue simulation
 
   5. *timeWriteBegin*: Dimensionless time to start fluid mesh (in DatFlow) and body mesh (in DatBody) writing, also is the start time for fluid averaging
 
@@ -199,66 +199,59 @@ $PBS_WDIR/$PBS_ENAME
       (determined by the velocity control parameters **velocityKind**)
 
   13. *shearRateIn*, *velocityKind* : the velocity control parameters
-   * 0 : if *velocityKind* equals 0 , *shearRateIn* are the shear rate for incoming flow
+      * 0 : if *velocityKind* equals 0, *shearRateIn* are the shear rate for incoming flow
 
-     $U_\infty = U_{in} + 0 * shearRate(1) + y * shearRate(2) + z * shearRate(3)$
+        $U_\infty = U_{\mathrm{in}} + 0 \cdot \mathrm{shearRate}(1) + y \cdot \mathrm{shearRate}(2) + z \cdot \mathrm{shearRate}(3)$
 
-     $V_\infty = V_{in} + x * shearRate(1) + 0 * shearRate(2) + z * shearRate(3)$
+        $V_\infty = V_{\mathrm{in}} + x \cdot \mathrm{shearRate}(1) + 0 \cdot \mathrm{shearRate}(2) + z \cdot \mathrm{shearRate}(3)$
 
-     $W_\infty = W_{in} + x * shearRate(1) + y * shearRate(2) + 0 * shearRate(3)$
+        $W_\infty = W_{\mathrm{in}} + x \cdot \mathrm{shearRate}(1) + y \cdot \mathrm{shearRate}(2) + 0 \cdot \mathrm{shearRate}(3)$
 
-   * 1 : if *velocityKind* equals 2 , *shearRateIn* are the oscillatory parameter for incoming flow
+      * 1 : if *velocityKind* equals 2, *shearRateIn* are the oscillatory parameter for incoming flow
 
-     $U_\infty = U_{in} + shearRate(1) * cos(2 * pi * shearRate(2) * time + shearRate(3) * pi / 180)$
+        $U_\infty = U_{\mathrm{in}} + \mathrm{shearRate}(1) \cdot \cos(2\pi \cdot \mathrm{shearRate}(2) \cdot t + \mathrm{shearRate}(3) \cdot \pi / 180)$
 
-     $V_\infty = V_{in}$
+        $V_\infty = V_{\mathrm{in}}$
 
-     $W_\infty = W_{in}$
+        $W_\infty = W_{\mathrm{in}}$
 
   14. *VolumeForceIn,VolumeForceAmp,VolumeForceFreq,VolumeForcePhi* : Parameters for Volume Force
 
-      According to the NS equation : 
+      According to the NS equation:
 
-      $rho * Du/Dt = rho * f_x - dp/dx$
+      $\rho Du/Dt = \rho f_x - dp/dx$
 
       The volume force is calculated as following:
 
-      $volumeForce(1) = VolumeForceIn(1) + VolumeForceAmp * sin(2 * pi * VolumeForceFreq * time + VolumeForcePhi)$
+      $\mathrm{volumeForce}(1) = \mathrm{VolumeForceIn}(1) + \mathrm{VolumeForceAmp} \cdot \sin(2\pi \cdot \mathrm{VolumeForceFreq} \cdot t + \mathrm{VolumeForcePhi})$
 
-      $volumeForce(2) = VolumeForceIn(2)$
+      $\mathrm{volumeForce}(2) = \mathrm{VolumeForceIn}(2)$
 
-      $volumeForce(3) = VolumeForceIn(3)$
+      $\mathrm{volumeForce}(3) = \mathrm{VolumeForceIn}(3)$
 
   15. *TrefType*: Determining the definition of reference time
 
-      * 0  : Caculated by referece length and reference velocity 
+      * 0 : Calculated by reference length and reference velocity
 
-        $Tref = Lref / Uref$
+        $T_{\mathrm{ref}} = L_{\mathrm{ref}} / U_{\mathrm{ref}}$
 
-      * 1  : Caculated by the maximum frequency of the bodies 
+      * 1 : Calculated by the maximum frequency of the bodies
 
-        $Tref = 1 / max(frequency)$
+        $T_{\mathrm{ref}} = 1 / \max(\mathrm{frequency})$
 
-      * *else*  : The input value Tref in parameter file inflow.dat
+      * *else* : The input value `Tref` in parameter file `inFlow.dat`
 
-  16. *UrefType*:  Determining the definition of reference velocity
+  16. *UrefType*: Determining the definition of reference velocity
 
-      * 0  : X-incoming flow velocity : $U_\infty$
-
-      * 1  : Y-incoming flow velocity : $V_\infty$
-
-      * 2  : Z-incoming flow velocity : $W_\infty$
-
-      * 3  : Incoming flow velocity magnitude : $\sqrt{U_\infty^2 + V_\infty^2}$
-
-      * 4  : The velocity amplitude only for **velocityKind**  2 : $|shearRateIn(1)|$
-      * 5  : Flapping frequency velocity : $L f$
-
-      - 6  : Maximum plunging velocity : $2\pi f a$
-
-      - 7  : Twice maximum plunging velocity used by Park et al. (2017) PoF : $2\pi f a * 2$
-
-      - *else* : The input value Uref in parameter file inflow.dat
+      * 0 : X-incoming flow velocity: $U_\infty$
+      * 1 : Y-incoming flow velocity: $V_\infty$
+      * 2 : Z-incoming flow velocity: $W_\infty$
+      * 3 : Incoming flow velocity magnitude: $\sqrt{U_\infty^2 + V_\infty^2}$
+      * 4 : The velocity amplitude only for **velocityKind** 2: $|\mathrm{shearRateIn}(1)|$
+      * 5 : Flapping frequency velocity: $L f$
+      * 6 : Maximum plunging velocity: $2\pi f a$
+      * 7 : Twice maximum plunging velocity used by Park et al. (2017) PoF: $2\pi f a \cdot 2$
+      * *else* : The input value `Uref` in parameter file `inFlow.dat`
 
   17. *ntolLBM*: Maximum number of iterations for the LBM method
 
@@ -301,7 +294,7 @@ $PBS_WDIR/$PBS_ENAME
      + 103: First order extrapolation boundary conditions
      + 104: Second-order extrapolation boundary conditions
      + 201: Fixed wall(full way bounce back)
-     + 202: Moving wall, only for the top and bottom boundaries $(ymin, ymax)$
+     + 202: Moving wall, only for the top and bottom boundaries $(y_{\min}, y_{\max})$
      + 203: Fixed wall(half way bounce back, good choice for turbulent in LES compute)
      + 204: Moving wall(half way bounce back, good choice for turbulent in LES compute)
      + 301: Periodic Boundary(For the son block, the xDim/yDim/zDim should have have one more layer than the father block)
@@ -325,44 +318,42 @@ $PBS_WDIR/$PBS_ENAME
       + 1: rigid body
       + 3: flexible circular rod with VFIFE (legacy implicit FEM model `2` has been removed)
 
-  13. *iBodyType(iFish)* : Type of virtual object
+  7. *iBodyType(iFish)* : Type of virtual object
 
       + -1: surface mesh object (need gmsh file, .msh is written in "version 2 ASCII")
       +  0: rod (.dat)
       +  1: plate (.dat)
       +  2: circular rod surface generated from a `Frame3D` centreline (.dat)
 
-  14. *isMotionGiven* : Degrees of freedom in six directions
+  8. *isMotionGiven* : Degrees of freedom in six directions
 
-  15. *denR(iFish)* : Density ratio. For circular VFIFE rods (`iBodyType = 2`), `denR` is the bulk density ratio $\rho_s/\rho_f$. For non-circular bodies, it is $(\rho_b h)/(\rho_f L)$, where $L$ is the virtual plate thickness.
+  9. *denR(iFish)* : Density ratio. For circular VFIFE rods (`iBodyType = 2`), `denR` is the bulk density ratio $\rho_s/\rho_f$. For non-circular bodies, it is $(\rho_b h)/(\rho_f L)$, where $L$ is the virtual plate thickness.
 
-  16. *psR(iFish)* : Poisson ratio
+  10. *psR(iFish)* : Poisson ratio
 
-  17. *EmR(iFish), tcR(iFish)* : Required line. For circular VFIFE rods (`iBodyType = 2`), `EmR` is $E/(\rho_f U_{\mathrm{ref}}^2)$ and `tcR` is $D/L_{\mathrm{ref}}$; these values overwrite the material properties read from `cilia.dat`.
+  11. *EmR(iFish), tcR(iFish)* : Required line. For circular VFIFE rods (`iBodyType = 2`), `EmR` is $E/(\rho_f U_{\mathrm{ref}}^2)$ and `tcR` is $D/L_{\mathrm{ref}}$; these values overwrite the material properties read from `cilia.dat`.
 
-  18. *Freq(iFish), St(iFish)* : The flapping frequency and Strouhal number for flexible/prescribed bodies
+  12. *Freq(iFish), St(iFish)* : The flapping frequency and Strouhal number for flexible/prescribed bodies
 
-  18. *firstXYZ* : The initial position of the first point of the bodies
+  13. *firstXYZ* : The initial position of the first point of the bodies
 
-  19. *deltaXYZ* : If there are more than one bodies in a type, *deltaXYZ* determines the interval between front and rear solids
+  14. *deltaXYZ* : If there are more than one bodies in a type, *deltaXYZ* determines the interval between front and rear solids
 
-  19. *initXYZVel* : The given initial translatory velocity for the flexible body and the given translational velocity for the rigid body.
+  15. *initXYZVel* : The given initial translatory velocity for the flexible body and the given translational velocity for the rigid body.
 
-  21. *XYZAmpl, XYZPhi* : Parameters for body flapping
+  16. *XYZAmpl, XYZPhi* : Parameters for body flapping
 
-       - $XYZ = XYZAmpl * dcos(2.0 * pi * Freq * time + XYZPhi)$
+       - $\mathrm{XYZ} = \mathrm{XYZAmpl} \cdot \cos(2\pi \cdot \mathrm{Freq} \cdot t + \mathrm{XYZPhi})$
 
-  22. *AoAo, AoAAmpl, AoAPhi* : Parameters for body rotation
+  17. *AoAo, AoAAmpl, AoAPhi* : Parameters for body rotation
 
-       - $Theta = AoAo + AoAAmpl * dcos(2.0 * pi * Freq * time + AoAPhi)$
+       - $\Theta = \mathrm{AoAo} + \mathrm{AoAAmpl} \cdot \cos(2\pi \cdot \mathrm{Freq} \cdot t + \mathrm{AoAPhi})$
 
 - **MagneticDipole** *(optional, for uniformly magnetized hard-magnetic VFIFE cilia)*
 
   Add this optional section anywhere in `inFlow.dat` to attach a body-fixed hard-magnetic dipole moment to every VFIFE node (using the same half-element volume allocation as lumped mass):
 
-  ```math
-  \mathbf{m}_i = M_r V_i\,\mathbf{R}_i\hat{\mathbf{m}}^{\mathrm{loc}}, \qquad V_i = \sum_{e \ni i} \frac{1}{2} A L_e
-  ```
+  $\displaystyle \mathbf{m_i} = M_r V_i \mathbf{R_i}\hat{\mathbf{m}}^{\mathrm{loc}}, \qquad V_i = \sum_{e \ni i} \frac{1}{2} A L_e$
 
   Magnetic torques $\boldsymbol{\tau_i}=\mathbf{m_i}\times\mathbf{B}(t)$ are evaluated inside every VFIFE structural substep and stored separately in `magful` without altering hydrodynamic `extful`.
 
@@ -374,9 +365,7 @@ $PBS_WDIR/$PBS_ENAME
 
   The applied field is:
 
-  ```math
-  \tilde{\mathbf{B}}(t) = \mathbf{b}_0 + \mathbf{b}_c\cos(2\pi f_B t + \phi_B) + \mathbf{b}_s\sin(2\pi f_B t + \phi_B)
-  ```
+  $\displaystyle \tilde{\mathbf{B}}(t) = \mathbf{b_0} + \mathbf{b_c}\cos(2\pi f_B t + \phi_B) + \mathbf{b_s}\sin(2\pi f_B t + \phi_B)$
 
   This covers static, oscillating, planar rotating, and 3D conical rotating fields. See [examples/magnetic_cilia/](examples/magnetic_cilia/) for a complete FSI and standalone example. When `UrefType=5` or `TrefType=1` and the root is stationary, `mag_freq` is used to define $U_{\mathrm{ref}}=L_{\mathrm{ref}}f_B$ and $T_{\mathrm{ref}}=1/f_B$. Because changing `mag_freq` under those modes also rescales $U_{\mathrm{ref}}$, $\nu = U_{\mathrm{ref}}L_{\mathrm{ref}}/\mathrm{Re}$, $E = \mathrm{EmR} \cdot \rho_f U_{\mathrm{ref}}^2$, and $M_r B_{\mathrm{ref}} = \mathrm{magR} \cdot \rho_f U_{\mathrm{ref}}^2$, use a prescribed `UrefType` (e.g., `8`) and `TrefType` (e.g., `2` or `0`) when performing a frequency sweep at fixed material properties and field strength. Note that clamped root node `1` is assigned half of the first element's magnetic moment volume (included in the `check.dat` `(all)` line), while dynamic torque and magnetic potential energy evaluations sum over free nodes `2..nND`.
 
@@ -405,14 +394,14 @@ $PBS_WDIR/$PBS_ENAME
 - **Files in DatInfo description**
 
 1. *power.dat* : The power information of the bodies
-   - *Ptot*  : *Px* + *Py* + *Pz*
-   - *Px*,*Py*,*Pz* : Output power calculated by ($\mathrm{force} \cdot \mathrm{velocity}$)
+   - $P_{\mathrm{tot}} = P_x + P_y + P_z$
+   - $P_x, P_y, P_z$ : Output power calculated by ($\mathrm{force} \cdot \mathrm{velocity}$)
 2. *energy.dat* : The energy of the bodies
-   - *E_s* : Streching strain energy
-   - *E_b* : Bending strain energy
-   - *E_p* : Total strain energy calculated by (*E_s* + *E_b*)
-   - *E_v* : Kinetic energy
-   - *E_tot* : total energy calculated by (*E_p* + *E_w*)
+   - $E_s$ : Stretching strain energy
+   - $E_b$ : Bending strain energy
+   - $E_p$ : Total strain energy calculated by ($E_s + E_b$)
+   - $E_v$ : Kinetic energy
+   - $E_{\mathrm{tot}}$ : Total energy calculated by ($E_p + E_v$)
 3. *forces.dat* :The forces exerted on the bodies
 4. *firstNode.dat* : The information of the first point of the bodies 
 5. *centerNode.dat.dat* : The information of the center point of the bodies 
