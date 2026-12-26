@@ -1,0 +1,72 @@
+# Two-cilia passive crossflow-sensing example using MagTense 3D magnetostatics.
+# Set MagTense interact_mode to 0 to disable inter-cilia magnetic interaction,
+# or 1 to enable mutual magnetic torque and Kelvin gradient force.
+Parallel
+4
+EndParallel
+FlowCondition
+0 1                              ! fresh start, automatic VFIFE substeps
+0.002499 0.00125                 ! 20 fluid steps (dt=dh=0.0625), checkpoint every 10
+0 0.0025
+1 0.000625 0.000125              ! flow, body and monitoring outputs
+20 1                             ! Re, fluid density
+0.02 0 0                         ! uniform crossflow along +x
+0 0 0 0
+0 0 0
+0 0 0
+1 10                             ! prescribed Lref=L
+0 500                            ! Tref=Lref/Uref=500
+0 0.02                           ! Uref=U_infty=0.02
+12 1e-3                          ! IBM iteration cap, slip tolerance
+1
+ENDFlowCondition
+FluidBlocks
+1
+1 1 0 0
+129 65 193
+0.0625 -2 -2 0                   ! D/16, x=[-2,6], y=[-2,2], z=[0,12]
+101 103 302 302 201 302          ! velocity inlet, outlet, slip sides, no-slip bed, slip top
+0 0 0 0 0 0 0 0 0 0
+ENDFluidBlocks
+SolidBody
+0.03                             ! IBM relaxation (optional: dampK, dampM; default 0, 0)
+2 1                              ! two cilia, one group
+2 2 1 1                          ! arranged along +x
+cilia.dat
+3 2                              ! VFIFE, circular IBM (default 256 points/ring and 8 cap bands)
+1 1 1
+1 1 1
+1.2 0.3                          ! rho_s/rho_f, Poisson ratio
+2000 0.1                         ! E/(rho_f Uref^2), D/Lref
+0 0
+0 0 0                            ! first root on lower wall
+2.5 0 0                          ! streamwise spacing between cilia
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+ENDSolidBody
+MagneticSensor
+3 20 1                           ! mode 3: MagTense 3D tiles (20 cylinder segments per cilium)
+1.0 1 0 0                        ! B_scale (1.0 -> B/(mu0*Mr); Br[T] -> B[T]), local mag dir
+2                                ! two 3-axis sensors centered under each cilium root
+0.0 0.0 -0.25
+2.5 0.0 -0.25
+ENDMagneticSensor
+MagTense
+1 1                              ! interact_mode (0=off, 1=on), enable_grad_force (0=off, 1=on)
+20 1 1                           ! n_tiles (0=nEL), tile_type (1=cylinder, 2=prism), update_stride
+50.0 1 0 0                       ! mag_self_R = mu0*Mr^2/(rho_f*Uref^2), local mag dir
+1 1.0 1.0 1e-6 100               ! magnet_type (1=hard, 3=soft const mu_r), mu_r_ea, mu_r_oa, max_err, max_it
+ENDMagTense
+ProbingFluid
+1 1
+1 0 5
+ProbingSolid
+3
+1
+81
+161
+ENDProbing

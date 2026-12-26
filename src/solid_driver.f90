@@ -3,7 +3,10 @@
 program solid_driver
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use SolidSolver, only: BeamSolver, BodyModelVFIFE, Set_SolidSolver_Params
-    use VFIFEBeam, only: evaluate_magnetic_loads, vector_length
+    use VFIFEBeam, only: evaluate_magnetic_loads, vector_length, magnetic_field_at
+    use MagTenseCoupler, only: build_rod_magtense_tiles, solve_magtense_system, &
+                               evaluate_rod_magtense_sensor
+    use TileNComponents, only: MagTile, magnetTypeHard, magnetTypeSoftConstPerm
     implicit none
 
     character(len=40) :: mesh_file = 'cilia.dat'
@@ -25,6 +28,8 @@ program solid_driver
     real(8) :: sensor_pos(3) = [0.d0, 0.d0, -0.25d0]
     real(8) :: sensor_axes(3,3) = reshape([1.d0,0.d0,0.d0, 0.d0,1.d0,0.d0, 0.d0,0.d0,1.d0], [3,3])
     character(len=128) :: sensor_file = ''
+    integer :: magtense_tiles = 0, magtense_tile_type = 1, magtense_magnet_type = 1, magtense_max_it = 100
+    real(8) :: magtense_mu_r_ea = 1.d0, magtense_mu_r_oa = 1.d0, magtense_self_R = 0.d0, magtense_max_err = 1.d-6
     integer :: dipole_mode = 0, dipole_rings = 8, dipole_azimuth = 256
     real(8) :: dipole_scale = 0.d0, dipole_mag_dir(3) = 0.d0
     character(len=128) :: dipole_file = ''
@@ -46,6 +51,8 @@ program solid_driver
         magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase, &
         sensor_mode, sensor_rings, sensor_azimuth, sensor_Bscale, sensor_mag_dir, &
         sensor_pos, sensor_axes, sensor_file, &
+        magtense_tiles, magtense_tile_type, magtense_magnet_type, &
+        magtense_mu_r_ea, magtense_mu_r_oa, magtense_self_R, magtense_max_err, magtense_max_it, &
         dipole_mode, dipole_rings, dipole_azimuth, dipole_scale, dipole_mag_dir, dipole_file, &
         history_file, tecplot_file
 
@@ -72,7 +79,7 @@ program solid_driver
         error stop 'Invalid time-stepping parameters: require dt>0, nsteps>=0, output_every>=1'
     if ((.not. ieee_is_finite(magR)) .or. magR < 0.d0) &
         error stop 'magR must be finite and nonnegative'
-    if (sensor_mode == 1 .or. sensor_mode == 2) then
+    if (sensor_mode >= 1 .and. sensor_mode <= 3) then
         if ((.not. ieee_is_finite(sensor_Bscale)) .or. sensor_Bscale <= 0.d0) &
             error stop 'sensor_Bscale must be finite and positive'
         if ((.not. all(ieee_is_finite(sensor_mag_dir))) .or. &
@@ -80,6 +87,12 @@ program solid_driver
             (.not. all(ieee_is_finite(sensor_axes)))) &
             error stop 'sensor_mag_dir, sensor_pos, and sensor_axes must be finite'
     endif
+    if (magtense_tiles < 0 .or. (magtense_tile_type /= 1 .and. magtense_tile_type /= 2)) &
+        error stop 'Invalid magtense_tiles or magtense_tile_type'
+    if (magtense_magnet_type /= magnetTypeHard .and. magtense_magnet_type /= magnetTypeSoftConstPerm) &
+        error stop 'magtense_magnet_type must be 1 (hard) or 3 (soft const mu_r)'
+    if (magtense_mu_r_ea < 1.d0 .or. magtense_mu_r_oa < 1.d0 .or. magtense_self_R < 0.d0) &
+        error stop 'Require magtense_mu_r_ea/oa >= 1 and magtense_self_R >= 0'
 
     ! Configure and initialise standalone VFIFE circular beam solver.
     call Set_SolidSolver_Params(dampK, dampM)
@@ -113,7 +126,7 @@ program solid_driver
 
     write_hist = (len_trim(history_file) > 0)
     write_tec = (len_trim(tecplot_file) > 0)
-    write_sens = ((sensor_mode == 1 .or. sensor_mode == 2) .and. len_trim(sensor_file) > 0)
+    write_sens = ((sensor_mode >= 1 .and. sensor_mode <= 3) .and. len_trim(sensor_file) > 0)
     write_dip = (len_trim(dipole_file) > 0)
     if (write_dip) then
         if (dipole_mode == 0) then
@@ -121,8 +134,12 @@ program solid_driver
                 dipole_mode = sensor_mode
                 dipole_rings = sensor_rings
                 dipole_azimuth = sensor_azimuth
+            elseif (sensor_mode == 3) then
+                dipole_mode = 2
+                dipole_rings = 8
+                dipole_azimuth = 256
             else
-                error stop 'dipole_mode=0 requires sensor_mode=1 or 2; set dipole_mode explicitly'
+                error stop 'dipole_mode=0 requires sensor_mode=1, 2, or 3; set dipole_mode explicitly'
             endif
         elseif (dipole_mode /= 1 .and. dipole_mode /= 2) then
             error stop 'dipole_mode must be 0 (inherit), 1 (point), or 2 (section rings)'
@@ -167,8 +184,15 @@ program solid_driver
             dipole_mode, dipole_rings, dipole_azimuth)
     endif
     if (write_sens) then
-        call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
-            sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_base)
+        if (sensor_mode == 3) then
+            call eval_driver_magtense_sensor(beam, 0.d0, Lref, sensor_Bscale, sensor_mag_dir, &
+                magtense_tiles, magtense_tile_type, magtense_magnet_type, &
+                magtense_mu_r_ea, magtense_mu_r_oa, magtense_self_R, magtense_max_err, magtense_max_it, &
+                sensor_pos, sensor_axes, b_base)
+        else
+            call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
+                sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_base)
+        endif
         open(newunit=sens_unit, file=trim(sensor_file), status='replace', action='write')
         write(sens_unit,'(A)') '# step time Bx By Bz dBx dBy dBz'
         write(sens_unit,'(I8,1X,7ES22.12)') 0, 0.d0, b_base(1:3), 0.d0, 0.d0, 0.d0
@@ -192,6 +216,9 @@ program solid_driver
     ! Time integration loop with external-load hook (no fluid/LBM calls).
     do step = 1, nsteps
         time = dble(step) * dt
+        call update_driver_magtense_moment(beam, time - 0.5d0 * dt, Lref, denIn, Uref, &
+            magtense_tiles, magtense_tile_type, magtense_magnet_type, &
+            magtense_mu_r_ea, magtense_mu_r_oa, magtense_self_R, magtense_max_err, magtense_max_it, mag_dir)
         call apply_external_loads(beam, time, tip_force, tip_moment, uniform_force, uniform_moment)
         call beam%structure(1, time, 1, dt, dt)
         if (mod(step, output_every) == 0 .or. step == nsteps) then
@@ -202,8 +229,15 @@ program solid_driver
             endif
             if (write_tec) call beam%write_solid(Lref, Uref, Aref, Fref, 1, tec_unit)
             if (write_sens) then
-                call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
-                    sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_cur)
+                if (sensor_mode == 3) then
+                    call eval_driver_magtense_sensor(beam, time, Lref, sensor_Bscale, sensor_mag_dir, &
+                        magtense_tiles, magtense_tile_type, magtense_magnet_type, &
+                        magtense_mu_r_ea, magtense_mu_r_oa, magtense_self_R, magtense_max_err, magtense_max_it, &
+                        sensor_pos, sensor_axes, b_cur)
+                else
+                    call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
+                        sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_cur)
+                endif
                 write(sens_unit,'(I8,1X,7ES22.12)') step, time, b_cur(1:3), b_cur(1:3) - b_base(1:3)
             endif
             if (write_dip) then
@@ -224,6 +258,86 @@ program solid_driver
         ', tip=', beam%xyzful(beam%nND,1:3), ', E_total=', e_tot
 
 contains
+
+    subroutine eval_driver_magtense_sensor(solver, t, l_ref, b_scale, m_dir, n_tiles, t_type, m_type, &
+                                           mr_e, mr_o, self_R, merr, mit, s_pos, s_axes, b_out)
+        type(BeamSolver), intent(in) :: solver
+        real(8), intent(in) :: t, l_ref, b_scale, m_dir(3), mr_e, mr_o, self_R, merr
+        real(8), intent(in) :: s_pos(3), s_axes(3,3)
+        integer, intent(in) :: n_tiles, t_type, m_type, mit
+        real(8), intent(out) :: b_out(3)
+        real(8) :: h_app(3), b_ext(3)
+
+        logical :: has_ext_field
+
+        h_app = 0.d0
+        has_ext_field = (vector_length(solver%mag%b_const) > 0.d0 .or. &
+                         vector_length(solver%mag%b_cos) > 0.d0 .or. &
+                         vector_length(solver%mag%b_sin) > 0.d0 .or. &
+                         solver%mag%has_gradient)
+        if (m_type == magnetTypeSoftConstPerm) then
+            if (has_ext_field) then
+                call magnetic_field_at(solver%mag, t, solver%xyzful(1,1:3), b_ext)
+                h_app = b_ext
+            endif
+        elseif (solver%mag%active .and. self_R > 0.d0 .and. solver%magR > 0.d0) then
+            call magnetic_field_at(solver%mag, t, solver%xyzful(1,1:3), b_ext)
+            h_app = (solver%magR / self_R) * b_ext
+        endif
+        call evaluate_rod_magtense_sensor(solver%vfife, solver%xyzful, solver%triad_nn, l_ref, b_scale, m_dir, &
+            n_tiles, t_type, s_pos, s_axes, b_out, m_type, mr_e, mr_o, h_app, merr, mit)
+    end subroutine eval_driver_magtense_sensor
+
+    subroutine update_driver_magtense_moment(solver, t, l_ref, rho_f, u_ref, n_tiles, t_type, m_type, &
+                                             mr_e, mr_o, self_R, merr, mit, m_dir)
+        type(BeamSolver), intent(inout) :: solver
+        real(8), intent(in) :: t, l_ref, rho_f, u_ref, mr_e, mr_o, self_R, merr, m_dir(3)
+        integer, intent(in) :: n_tiles, t_type, m_type, mit
+        type(MagTile), allocatable :: tiles(:)
+        integer, allocatable :: elem_map(:)
+        real(8), allocatable :: h_app_tiles(:,:), centers(:,:), tile_m(:,:)
+        real(8) :: m_rem, b_ext(3), h_scale, ext_stress
+        logical :: has_ext_field
+        integer :: s, n_seg
+
+        if (m_type /= magnetTypeSoftConstPerm .and. abs(mr_e - 1.d0) <= 1.d-12 .and. &
+            abs(mr_o - 1.d0) <= 1.d-12) return
+        m_rem = merge(1.d0, 0.d0, m_type == magnetTypeHard)
+        call build_rod_magtense_tiles(solver%vfife, solver%xyzful, solver%triad_nn, l_ref, n_tiles, t_type, &
+            m_type, mr_e, mr_o, m_rem, m_dir, tiles, elem_map, centers)
+        n_seg = size(tiles)
+        allocate(h_app_tiles(n_seg, 3), tile_m(n_seg, 3))
+        h_app_tiles = 0.d0
+        has_ext_field = (vector_length(solver%mag%b_const) > 0.d0 .or. &
+                         vector_length(solver%mag%b_cos) > 0.d0 .or. &
+                         vector_length(solver%mag%b_sin) > 0.d0 .or. &
+                         solver%mag%has_gradient)
+        if (m_type == magnetTypeSoftConstPerm) then
+            if (has_ext_field) then
+                do s = 1, n_seg
+                    call magnetic_field_at(solver%mag, t, centers(s,:) * l_ref, b_ext)
+                    h_app_tiles(s,:) = b_ext
+                enddo
+            endif
+        elseif (solver%mag%active .and. self_R > 0.d0 .and. solver%magR > 0.d0) then
+            h_scale = solver%magR / self_R
+            do s = 1, n_seg
+                call magnetic_field_at(solver%mag, t, centers(s,:) * l_ref, b_ext)
+                h_app_tiles(s,:) = h_scale * b_ext
+            enddo
+        endif
+        call solve_magtense_system(tiles, n_seg, h_app_tiles, merr, mit)
+        do s = 1, n_seg
+            tile_m(s,:) = tiles(s)%M
+        enddo
+        if (m_type == magnetTypeSoftConstPerm) then
+            ext_stress = self_R * rho_f * u_ref**2
+        else
+            ext_stress = solver%magR * rho_f * u_ref**2
+        endif
+        call solver%vfife%update_external_moment_from_tiles(solver%mag, ext_stress, solver%triad_nn, tile_m, elem_map)
+        deallocate(tiles, elem_map, h_app_tiles, centers, tile_m)
+    end subroutine update_driver_magtense_moment
 
     subroutine apply_external_loads(solver, t, tip_f, tip_m, unif_f, unif_m)
         ! Plug-in point for magnetic dipole torques/forces, virtual sensors,

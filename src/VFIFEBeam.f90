@@ -8,7 +8,8 @@ module VFIFEBeam
     private
     public :: CircularBeam, SubstepImpedance, MagneticDipole, cross_product, vector_length, &
               make_frame, orthonormalise_frame, rotation_vector, magnetic_field_at, evaluate_magnetic_loads, &
-              concentric_ring_weights, evaluate_rod_sensor_field, write_rod_magnetic_dipoles
+              concentric_ring_weights, evaluate_rod_sensor_field, write_rod_magnetic_dipoles, &
+              set_mutual_magnetic, clear_mutual_magnetic, update_external_moment_from_tiles
 
     type :: CircularBeam
         real(8) :: area, second_moment, young, shear, density, max_step, largest_eigen
@@ -16,6 +17,8 @@ module VFIFEBeam
     contains
         procedure :: initialise
         procedure :: initialise_magnetic
+        procedure :: set_mutual_magnetic
+        procedure :: update_external_moment_from_tiles
         procedure :: internal_loads
         procedure :: advance
         procedure :: evaluate_sensor_field => evaluate_rod_sensor_field
@@ -33,6 +36,11 @@ module VFIFEBeam
         real(8) :: grad_b(3,3) = 0.d0             ! optional dB_i / dx_j (dimensionless B per length)
         real(8) :: grad_ref(3) = 0.d0
         logical :: has_gradient = .false.
+        logical :: has_mutual = .false.
+        logical :: has_mutual_grad = .false.
+        real(8), allocatable :: mutual_moment_local(:,:) ! (nND, 3), scaled by mag_self_stress * V_i
+        real(8), allocatable :: b_mutual(:,:)            ! (nND, 3), dimensionless inter-cilia H/M_ref
+        real(8), allocatable :: grad_b_mutual(:,:,:)     ! (3, 3, nND), d(b_mutual_i)/dx_j (1/length)
     end type MagneticDipole
 
     type :: SubstepImpedance
@@ -245,27 +253,36 @@ contains
         use_imp = .false.
         if (present(imp)) use_imp = imp%active
         use_mag = .false.
-        if (present(mag)) use_mag = mag%active
+        if (present(mag)) use_mag = (mag%active .or. mag%has_mutual)
         t0 = 0.d0
         if (present(t_start)) t0 = t_start
         step_cap = this%max_step
         if (kv > 0.d0) step_cap = min(step_cap, 0.25d0/(kv*this%largest_eigen))
         if (use_mag) then
-            b_bound = vector_length(mag%b_const) + vector_length(mag%b_cos) + vector_length(mag%b_sin)
-            if (mag%has_gradient) then
-                grad_span = 0.d0
-                do i = 2, n
-                    grad_span = max(grad_span, vector_length(position(i,1:3) - mag%grad_ref))
-                enddo
-                b_bound = b_bound + sqrt(sum(mag%grad_b**2)) * max(grad_span, sum(this%length))
-            endif
             mag_eigen = 0.d0
-            do i = 2, n
-                m_norm = vector_length(mag%moment_local(i,:))
-                mag_eigen = max(mag_eigen, m_norm * b_bound / minval(inertia(i,4:6)))
-            enddo
+            if (mag%active) then
+                b_bound = vector_length(mag%b_const) + vector_length(mag%b_cos) + vector_length(mag%b_sin)
+                if (mag%has_gradient) then
+                    grad_span = 0.d0
+                    do i = 2, n
+                        grad_span = max(grad_span, vector_length(position(i,1:3) - mag%grad_ref))
+                    enddo
+                    b_bound = b_bound + sqrt(sum(mag%grad_b**2)) * max(grad_span, sum(this%length))
+                endif
+                do i = 2, n
+                    m_norm = vector_length(mag%moment_local(i,:))
+                    mag_eigen = max(mag_eigen, m_norm * b_bound / minval(inertia(i,4:6)))
+                enddo
+                if (mag%freq > 0.d0) step_cap = min(step_cap, 1.d0 / (32.d0 * mag%freq))
+            endif
+            if (mag%has_mutual) then
+                do i = 2, n
+                    m_norm = vector_length(mag%mutual_moment_local(i,:))
+                    b_bound = vector_length(mag%b_mutual(i,:))
+                    mag_eigen = max(mag_eigen, m_norm * b_bound / minval(inertia(i,4:6)))
+                enddo
+            endif
             if (mag_eigen > 0.d0) step_cap = min(step_cap, 1.d0 / sqrt(2.d0 * (this%largest_eigen + mag_eigen)))
-            if (mag%freq > 0.d0) step_cap = min(step_cap, 1.d0 / (32.d0 * mag%freq))
         endif
         if (use_imp) then
             nrate = 0.d0
@@ -367,13 +384,13 @@ contains
         real(8), intent(in) :: time, position(:,:), frame(:,:,:)
         real(8), intent(out) :: mag_load(:,:)
         real(8), intent(out), optional :: mag_energy
-        real(8) :: m_global(3), b_field(3), pot
+        real(8) :: m_global(3), b_field(3), m_mut(3), pot
         integer :: i, n
 
         mag_load = 0.d0
         pot = 0.d0
+        n = size(position,1)
         if (mag%active) then
-            n = size(position,1)
             do i = 2, n
                 m_global = matmul(frame(:,:,i), mag%moment_local(i,:))
                 call magnetic_field_at(mag, time, position(i,1:3), b_field)
@@ -382,8 +399,130 @@ contains
                 if (present(mag_energy)) pot = pot - dot_product(m_global, b_field)
             enddo
         endif
+        if (mag%has_mutual) then
+            do i = 2, n
+                m_mut = matmul(frame(:,:,i), mag%mutual_moment_local(i,:))
+                mag_load(i,4:6) = mag_load(i,4:6) + cross_product(m_mut, mag%b_mutual(i,:))
+                if (mag%has_mutual_grad) &
+                    mag_load(i,1:3) = mag_load(i,1:3) + matmul(transpose(mag%grad_b_mutual(:,:,i)), m_mut)
+                if (present(mag_energy)) pot = pot - dot_product(m_mut, mag%b_mutual(i,:))
+            enddo
+        endif
         if (present(mag_energy)) mag_energy = pot
     end subroutine evaluate_magnetic_loads
+
+    subroutine clear_mutual_magnetic(mag)
+        type(MagneticDipole), intent(inout) :: mag
+        mag%has_mutual = .false.
+        mag%has_mutual_grad = .false.
+        if (allocated(mag%mutual_moment_local)) mag%mutual_moment_local = 0.d0
+        if (allocated(mag%b_mutual)) mag%b_mutual = 0.d0
+        if (allocated(mag%grad_b_mutual)) mag%grad_b_mutual = 0.d0
+    end subroutine clear_mutual_magnetic
+
+    subroutine set_mutual_magnetic(this, mag, mag_self_stress, frame, tile_m_global, elem_tile_map, &
+                                   b_inter_tile, grad_b_inter_tile, has_grad)
+        class(CircularBeam), intent(in) :: this
+        type(MagneticDipole), intent(inout) :: mag
+        real(8), intent(in) :: mag_self_stress
+        real(8), intent(in) :: frame(:,:,:), tile_m_global(:,:), b_inter_tile(:,:)
+        real(8), intent(in) :: grad_b_inter_tile(:,:,:)
+        integer, intent(in) :: elem_tile_map(:)
+        logical, intent(in) :: has_grad
+        real(8), allocatable :: vol_sum(:)
+        real(8) :: half_vol, m_loc(3)
+        integer :: nodes, nel, e, s, i
+
+        if (.not. allocated(this%length)) error stop 'Call CircularBeam%initialise before set_mutual_magnetic'
+        nodes = size(this%length) + 1
+        nel = nodes - 1
+        if (mag_self_stress <= 0.d0) then
+            call clear_mutual_magnetic(mag)
+            return
+        endif
+        if (allocated(mag%mutual_moment_local)) then
+            if (size(mag%mutual_moment_local,1) /= nodes) deallocate(mag%mutual_moment_local)
+        endif
+        if (allocated(mag%b_mutual)) then
+            if (size(mag%b_mutual,1) /= nodes) deallocate(mag%b_mutual)
+        endif
+        if (allocated(mag%grad_b_mutual)) then
+            if (size(mag%grad_b_mutual,3) /= nodes) deallocate(mag%grad_b_mutual)
+        endif
+        if (.not. allocated(mag%mutual_moment_local)) allocate(mag%mutual_moment_local(nodes,3))
+        if (.not. allocated(mag%b_mutual)) allocate(mag%b_mutual(nodes,3))
+        if (.not. allocated(mag%grad_b_mutual)) allocate(mag%grad_b_mutual(3,3,nodes))
+
+        allocate(vol_sum(nodes))
+        vol_sum = 0.d0
+        mag%mutual_moment_local = 0.d0
+        mag%b_mutual = 0.d0
+        mag%grad_b_mutual = 0.d0
+
+        do e = 1, nel
+            s = elem_tile_map(e)
+            half_vol = 0.5d0 * this%area * this%length(e)
+            m_loc = matmul(transpose(frame(:,:,e)), tile_m_global(s,:))
+            mag%mutual_moment_local(e,:) = mag%mutual_moment_local(e,:) + (mag_self_stress * half_vol) * m_loc
+            mag%b_mutual(e,:) = mag%b_mutual(e,:) + half_vol * b_inter_tile(s,:)
+            if (has_grad) mag%grad_b_mutual(:,:,e) = mag%grad_b_mutual(:,:,e) + half_vol * grad_b_inter_tile(:,:,s)
+            vol_sum(e) = vol_sum(e) + half_vol
+
+            m_loc = matmul(transpose(frame(:,:,e+1)), tile_m_global(s,:))
+            mag%mutual_moment_local(e+1,:) = mag%mutual_moment_local(e+1,:) + (mag_self_stress * half_vol) * m_loc
+            mag%b_mutual(e+1,:) = mag%b_mutual(e+1,:) + half_vol * b_inter_tile(s,:)
+            if (has_grad) mag%grad_b_mutual(:,:,e+1) = mag%grad_b_mutual(:,:,e+1) + half_vol * grad_b_inter_tile(:,:,s)
+            vol_sum(e+1) = vol_sum(e+1) + half_vol
+        enddo
+
+        do i = 1, nodes
+            if (vol_sum(i) > 0.d0) then
+                mag%b_mutual(i,:) = mag%b_mutual(i,:) / vol_sum(i)
+                if (has_grad) mag%grad_b_mutual(:,:,i) = mag%grad_b_mutual(:,:,i) / vol_sum(i)
+            endif
+        enddo
+        deallocate(vol_sum)
+        mag%has_mutual = .true.
+        mag%has_mutual_grad = has_grad
+    end subroutine set_mutual_magnetic
+
+    subroutine update_external_moment_from_tiles(this, mag, mag_ext_stress, frame, tile_m_global, elem_tile_map)
+        class(CircularBeam), intent(in) :: this
+        type(MagneticDipole), intent(inout) :: mag
+        real(8), intent(in) :: mag_ext_stress
+        real(8), intent(in) :: frame(:,:,:), tile_m_global(:,:)
+        integer, intent(in) :: elem_tile_map(:)
+        real(8) :: half_vol, m_loc(3)
+        logical :: has_field
+        integer :: nodes, nel, e, s
+
+        if (.not. allocated(this%length)) &
+            error stop 'Call CircularBeam%initialise before update_external_moment_from_tiles'
+        nodes = size(this%length) + 1
+        nel = nodes - 1
+        if (allocated(mag%moment_local)) then
+            if (size(mag%moment_local,1) /= nodes) deallocate(mag%moment_local)
+        endif
+        if (.not. allocated(mag%moment_local)) allocate(mag%moment_local(nodes,3))
+        mag%moment_local = 0.d0
+
+        has_field = (vector_length(mag%b_const) > 0.d0 .or. vector_length(mag%b_cos) > 0.d0 .or. &
+                     vector_length(mag%b_sin) > 0.d0 .or. mag%has_gradient)
+        if (mag_ext_stress <= 0.d0 .or. .not. has_field) then
+            mag%active = .false.
+            return
+        endif
+
+        do e = 1, nel
+            s = elem_tile_map(e)
+            half_vol = 0.5d0 * this%area * this%length(e)
+            m_loc = matmul(transpose(frame(:,:,e)), tile_m_global(s,:))
+            mag%moment_local(e,:) = mag%moment_local(e,:) + (mag_ext_stress * half_vol) * m_loc
+            m_loc = matmul(transpose(frame(:,:,e+1)), tile_m_global(s,:))
+            mag%moment_local(e+1,:) = mag%moment_local(e+1,:) + (mag_ext_stress * half_vol) * m_loc
+        enddo
+        mag%active = .true.
+    end subroutine update_external_moment_from_tiles
 
     pure subroutine concentric_ring_weights(n_rings, weights)
         integer, intent(in) :: n_rings

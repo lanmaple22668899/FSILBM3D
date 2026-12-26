@@ -2,7 +2,12 @@ module SolidBody
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use ConstParams
     use SolidSolver
-    use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights
+    use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights, magnetic_field_at, &
+                         clear_mutual_magnetic
+    use TileNComponents, only: MagTile, magnetTypeHard, magnetTypeSoftConstPerm
+    use MagTenseCoupler, only: MagTenseConfig, build_rod_magtense_tiles, solve_magtense_system, &
+                               evaluate_magtense_sensor_from_tiles, evaluate_rod_magtense_sensor, &
+                               evaluate_inter_cilia_loads
     implicit none
     private
     ! Immersed boundary method parameters
@@ -12,14 +17,22 @@ module SolidBody
     integer:: m_boundaryConditions(1:6)
     integer, parameter :: BodyTypeCylinder = 2, DefaultRingPoints = 256, DefaultCapBands = 8
     integer, parameter :: DefaultSensorRings = 8, DefaultSensorAzimuth = 256
+    integer, parameter :: DefaultSensorTiles = 0, DefaultSensorTileType = 1
     integer, allocatable :: m_numX(:),m_numY(:),m_numZ(:),m_fishNum(:)
     real(8), allocatable :: m_XYZo(:,:)
     ! Passive 3-axis magnetic sensor readout (zero feedback to fluid/structure)
     logical :: m_magSensorActive = .false.
     integer :: m_magSensorMode = 2, m_magSensorRings = DefaultSensorRings, m_magSensorAzimuth = DefaultSensorAzimuth
+    integer :: m_magSensorTiles = DefaultSensorTiles, m_magSensorTileType = DefaultSensorTileType
     integer :: m_nMagSensors = 0
     real(8) :: m_magSensorScale = 1.d0, m_magSensorDir(3) = [1.d0, 0.d0, 0.d0]
     real(8), allocatable :: m_magSensorPos(:,:), m_magSensorAxes(:,:,:), m_magSensorBase(:,:)
+    ! Optional MagTense finite-tile magnetostatics & selectable inter-cilia interaction
+    type(MagTenseConfig) :: m_magTense
+    integer :: m_magTenseStepCount = 0, m_magTenseNumRods = 0, m_magTenseNumTiles = 0
+    logical :: m_magTenseNeedsUpdate = .true., m_magTenseTilesValid = .false.
+    type(MagTile), allocatable :: m_magTenseTiles(:)
+    integer, allocatable :: m_magTenseRodIds(:), m_magTenseStart(:), m_magTenseEnd(:)
     ! Compact per-section-ring magnetic dipole spatial snapshot output (DatMag/)
     logical :: m_magOutActive = .false.
     integer :: m_magOutMode = 2, m_magOutRings = DefaultSensorRings, m_magOutAzimuth = DefaultSensorAzimuth
@@ -104,7 +117,9 @@ module SolidBody
         real(8):: s_scale, s_dir(3), s_pos(3), s_axes(3,3), col_len
         real(8):: o_scale, o_dir(3)
         integer:: isKB, s_idx, col_idx, o_mode, o_rings, o_azimuth, o_stride, ch_idx, ch_code
-        logical:: has_mag, has_sensor, has_mag_out
+        logical:: has_mag, has_sensor, has_mag_out, has_magtense
+        integer:: mt_interact, mt_grad, mt_ntiles, mt_ttype, mt_stride, mt_mtype, mt_maxit
+        real(8):: mt_selfR, mt_dir(3), mt_mure, mt_muro, mt_maxerr, mt_len
         character(len=256):: tok_lower
         integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment,ntok
         character(LEN=40) :: t_FEmeshName,keywordstr
@@ -339,12 +354,14 @@ module SolidBody
                 enddo
             endif
         endif
-        ! Optional MagneticSensor section (passive 3-axis dipole-field readout: mode 1 = point, 2 = section rings)
+        ! Optional MagneticSensor section (mode 1 = point, 2 = section rings, 3 = MagTense 3D tiles)
         m_magSensorActive = .false.
         m_nMagSensors = 0
         m_magSensorMode = 2
         m_magSensorRings = DefaultSensorRings
         m_magSensorAzimuth = DefaultSensorAzimuth
+        m_magSensorTiles = DefaultSensorTiles
+        m_magSensorTileType = DefaultSensorTileType
         m_magSensorScale = 1.d0
         m_magSensorDir = [1.d0, 0.d0, 0.d0]
         if (allocated(m_magSensorPos)) deallocate(m_magSensorPos, m_magSensorAxes, m_magSensorBase)
@@ -352,24 +369,48 @@ module SolidBody
         if (has_sensor) then
             if (m_nFish <= 0 .or. .not. any(VBodies(:)%rbm%circular_section)) &
                 error stop 'MagneticSensor requires at least one circular VFIFE/cylinder body'
-            ! Line 1: sensor_mode [n_rings n_azimuth]
+            ! Line 1: sensor_mode [param1 [param2]]
+            !   mode 1: point dipole
+            !   mode 2: section rings [n_rings n_azimuth]
+            !   mode 3: MagTense finite tiles [n_tiles [tile_type]] (tile_type: 1=cylinder, 2=prism)
             call readNextData(111, buffer)
             comment = index(buffer, '!')
             if (comment > 0) buffer(comment:) = ' '
             ntok = count_tokens(buffer)
+            m_magSensorRings = DefaultSensorRings
+            m_magSensorAzimuth = DefaultSensorAzimuth
+            m_magSensorTiles = DefaultSensorTiles
+            m_magSensorTileType = DefaultSensorTileType
             if (ntok == 1) then
                 read(buffer, *, iostat=ios) m_magSensorMode
-                m_magSensorRings = DefaultSensorRings
-                m_magSensorAzimuth = DefaultSensorAzimuth
+            elseif (ntok == 2) then
+                read(buffer, *, iostat=ios) m_magSensorMode, m_magSensorTiles
+                if (m_magSensorMode /= 3) &
+                    error stop 'Invalid MagneticSensor line 1: 2-integer form is only valid for mode 3 (3 n_tiles)'
             elseif (ntok == 3) then
-                read(buffer, *, iostat=ios) m_magSensorMode, m_magSensorRings, m_magSensorAzimuth
+                read(buffer, *, iostat=ios) m_magSensorMode, s_idx, col_idx
+                if (m_magSensorMode == 2) then
+                    m_magSensorRings = s_idx
+                    m_magSensorAzimuth = col_idx
+                elseif (m_magSensorMode == 3) then
+                    m_magSensorTiles = s_idx
+                    m_magSensorTileType = col_idx
+                else
+                    error stop 'Invalid MagneticSensor line 1: 3-integer form is only valid for mode 2 or 3'
+                endif
             else
-                error stop 'Invalid MagneticSensor line 1: expected 1 value (mode) or 3 values (mode n_rings n_azimuth)'
+                error stop 'Invalid MagneticSensor line 1: expected 1..3 integers'
             endif
-            if (ios /= 0 .or. (m_magSensorMode /= 1 .and. m_magSensorMode /= 2)) &
-                error stop 'Invalid MagneticSensor mode: expected 1 (point) or 2 (section rings)'
-            if (m_magSensorRings < 1 .or. m_magSensorAzimuth < 3) &
+            if (ios /= 0 .or. (m_magSensorMode /= 1 .and. m_magSensorMode /= 2 .and. m_magSensorMode /= 3)) &
+                error stop 'Invalid MagneticSensor mode: expected 1 (point), 2 (section rings), or 3 (MagTense)'
+            if (m_magSensorMode == 2 .and. (m_magSensorRings < 1 .or. m_magSensorAzimuth < 3)) &
                 error stop 'Invalid MagneticSensor discretization: require n_rings >= 1 and n_azimuth >= 3'
+            if (m_magSensorMode == 3) then
+                if (m_magSensorTiles < 0) &
+                    error stop 'Invalid MagneticSensor MagTense tile count: require n_tiles >= 0 (0=nEL)'
+                if (m_magSensorTileType /= 1 .and. m_magSensorTileType /= 2) &
+                    error stop 'Invalid MagneticSensor MagTense tile_type: expected 1 (cylinder) or 2 (prism)'
+            endif
 
             ! Line 2: b_scale [mx my mz] (1.0 -> B/(mu0*Mr); Br in Tesla -> physical B in Tesla)
             call readNextData(111, buffer)
@@ -467,9 +508,15 @@ module SolidBody
             if (o_mode == 0) then
                 if (.not. m_magSensorActive) &
                     error stop 'MagneticOutput mode 0 requires an active MagneticSensor section'
-                m_magOutMode = m_magSensorMode
-                m_magOutRings = m_magSensorRings
-                m_magOutAzimuth = m_magSensorAzimuth
+                if (m_magSensorMode == 3) then
+                    m_magOutMode = 2
+                    m_magOutRings = DefaultSensorRings
+                    m_magOutAzimuth = DefaultSensorAzimuth
+                else
+                    m_magOutMode = m_magSensorMode
+                    m_magOutRings = m_magSensorRings
+                    m_magOutAzimuth = m_magSensorAzimuth
+                endif
             else
                 m_magOutMode = o_mode
                 m_magOutRings = o_rings
@@ -529,6 +576,124 @@ module SolidBody
                 m_magOutStride = o_stride
             endif
             m_magOutActive = .true.
+        endif
+        ! Optional MagTense section (finite-tile self-consistent magnetostatics & selectable inter-cilia coupling)
+        m_magTense = MagTenseConfig()
+        m_magTenseStepCount = 0
+        m_magTenseNeedsUpdate = .true.
+        m_magTenseTilesValid = .false.
+        if (allocated(m_magTenseTiles)) deallocate(m_magTenseTiles)
+        if (allocated(m_magTenseRodIds)) deallocate(m_magTenseRodIds, m_magTenseStart, m_magTenseEnd)
+        call found_optional_keyword(111, 'MagTense', has_magtense)
+        if (has_magtense) then
+            if (m_nFish <= 0 .or. .not. any(VBodies(:)%rbm%circular_section)) &
+                error stop 'MagTense requires at least one circular VFIFE/cylinder body'
+            ! Line 1: interact_mode [enable_grad_force]
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            mt_grad = 1
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) mt_interact
+            elseif (ntok == 2) then
+                read(buffer, *, iostat=ios) mt_interact, mt_grad
+            else
+                error stop 'Invalid MagTense line 1: expected interact_mode [enable_grad_force]'
+            endif
+            if (ios /= 0 .or. (mt_interact /= 0 .and. mt_interact /= 1) .or. &
+                (mt_grad /= 0 .and. mt_grad /= 1)) &
+                error stop 'Invalid MagTense line 1: interact_mode and enable_grad_force must be 0 or 1'
+
+            ! Line 2: n_tiles [tile_type [update_stride]]
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            mt_ttype = 1
+            mt_stride = 1
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) mt_ntiles
+            elseif (ntok == 2) then
+                read(buffer, *, iostat=ios) mt_ntiles, mt_ttype
+            elseif (ntok == 3) then
+                read(buffer, *, iostat=ios) mt_ntiles, mt_ttype, mt_stride
+            else
+                error stop 'Invalid MagTense line 2: expected n_tiles [tile_type [update_stride]]'
+            endif
+            if (ios /= 0 .or. mt_ntiles < 0 .or. (mt_ttype /= 1 .and. mt_ttype /= 2) .or. mt_stride < 1) &
+                error stop 'Invalid MagTense line 2: require n_tiles>=0, tile_type in {1,2}, update_stride>=1'
+
+            ! Line 3: mag_self_R [mx my mz]
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            if (m_magSensorActive) then
+                mt_dir = m_magSensorDir
+            else
+                mt_dir = mag_dir
+            endif
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) mt_selfR
+            elseif (ntok == 4) then
+                read(buffer, *, iostat=ios) mt_selfR, mt_dir(1:3)
+            else
+                error stop 'Invalid MagTense line 3: expected mag_self_R [mx my mz]'
+            endif
+            if (ios /= 0 .or. (.not. ieee_is_finite(mt_selfR)) .or. mt_selfR < 0.d0 .or. &
+                (.not. all(ieee_is_finite(mt_dir)))) &
+                error stop 'Invalid MagTense line 3: require finite mag_self_R >= 0 and finite direction'
+            mt_len = vector_length(mt_dir)
+            if (mt_len <= 1.d-12) error stop 'MagTense requires a nonzero magnetization direction'
+            mt_dir = mt_dir / mt_len
+
+            ! Line 4 (optional before ENDMagTense): magnet_type mu_r_ea [mu_r_oa [max_err max_it]]
+            mt_mtype = magnetTypeHard
+            mt_mure = 1.d0
+            mt_muro = 1.d0
+            mt_maxerr = 1.d-6
+            mt_maxit = 100
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            tok_lower = adjustl(buffer)
+            do ch_idx = 1, len_trim(tok_lower)
+                ch_code = iachar(tok_lower(ch_idx:ch_idx))
+                if (ch_code >= iachar('A') .and. ch_code <= iachar('Z')) tok_lower(ch_idx:ch_idx) = achar(ch_code + 32)
+            enddo
+            if (trim(tok_lower) /= 'endmagtense') then
+                ntok = count_tokens(buffer)
+                if (ntok == 2) then
+                    read(buffer, *, iostat=ios) mt_mtype, mt_mure
+                    mt_muro = mt_mure
+                elseif (ntok == 3) then
+                    read(buffer, *, iostat=ios) mt_mtype, mt_mure, mt_muro
+                elseif (ntok == 5) then
+                    read(buffer, *, iostat=ios) mt_mtype, mt_mure, mt_muro, mt_maxerr, mt_maxit
+                else
+                    error stop 'Invalid MagTense line 4: expected magnet_type mu_r_ea [mu_r_oa [max_err max_it]]'
+                endif
+                if (ios /= 0 .or. (mt_mtype /= magnetTypeHard .and. mt_mtype /= magnetTypeSoftConstPerm) .or. &
+                    (.not. ieee_is_finite(mt_mure)) .or. (.not. ieee_is_finite(mt_muro)) .or. &
+                    mt_mure < 1.d0 .or. mt_muro < 1.d0 .or. &
+                    (.not. ieee_is_finite(mt_maxerr)) .or. mt_maxerr <= 0.d0 .or. mt_maxit < 1) &
+                    error stop 'Invalid MagTense line 4: require magnet_type in {1,3}, mu_r>=1, max_err>0, max_it>=1'
+            endif
+
+            m_magTense%active = .true.
+            m_magTense%interact_mode = mt_interact
+            m_magTense%enable_grad_force = (mt_grad == 1)
+            m_magTense%n_tiles = mt_ntiles
+            m_magTense%tile_type = mt_ttype
+            m_magTense%update_stride = mt_stride
+            m_magTense%mag_self_R = mt_selfR
+            m_magTense%mag_dir = mt_dir
+            m_magTense%magnet_type = mt_mtype
+            m_magTense%mu_r_ea = mt_mure
+            m_magTense%mu_r_oa = mt_muro
+            m_magTense%max_err = mt_maxerr
+            m_magTense%max_it = mt_maxit
         endif
         close(111)
     end subroutine read_solid_files
@@ -683,6 +848,10 @@ module SolidBody
             call VBodies(iFish)%rbm%Initialise(time,g)
             call VBodies(iFish)%Initialise()
         enddo
+        if (m_magTense%active) then
+            m_magTenseStepCount = 0
+            call update_magtense_bodies(time)
+        endif
         if (m_magSensorActive) then
             do s = 1, m_nMagSensors
                 call evaluate_all_rods_sensor(s, m_magSensorBase(:,s))
@@ -726,6 +895,12 @@ module SolidBody
         integer,intent(in):: isubstep
         real(8),intent(in):: time,deltat,subdeltat
         integer:: iFish, i
+        if (m_magTense%active .and. bodies(0) > 0 .and. isubstep == 1) then
+            m_magTenseStepCount = m_magTenseStepCount + 1
+            if (m_magTenseNeedsUpdate .or. mod(m_magTenseStepCount - 1, m_magTense%update_stride) == 0) then
+                call update_magtense_bodies(time - deltat + 0.5d0 * deltat)
+            endif
+        endif
         !$OMP PARALLEL DO SCHEDULE(DYNAMIC) PRIVATE(iFish)
         do i = 1,bodies(0)
             iFish = bodies(i)
@@ -788,6 +963,11 @@ module SolidBody
             call VBodies(iFish)%rbm%read_solid_temp(fid)
             call VBodies(iFish)%CylinderUpdatePosVelArea()
         enddo
+        if (m_magTense%active) then
+            m_magTenseStepCount = 0
+            m_magTenseNeedsUpdate = .true.
+            m_magTenseTilesValid = .false.
+        endif
     end subroutine
 
 !    !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -862,9 +1042,12 @@ module SolidBody
             write(111,'(A)') '----------------------------- MagneticSensor -------------------------------'
             if (m_magSensorMode == 1) then
                 write(111,'(A)') 'Sensor dipole mode       = 1 (point: lumped at centerline nodes)'
-            else
+            elseif (m_magSensorMode == 2) then
                 write(111,'(A,I0,A,I0,A)') 'Sensor dipole mode       = 2 (section rings: ', &
                     m_magSensorRings, ' rings x ', m_magSensorAzimuth, ' pts/ring)'
+            else
+                write(111,'(A,I0,A,I0,A)') 'Sensor dipole mode       = 3 (MagTense tiles: n_tiles=', &
+                    m_magSensorTiles, ', tile_type=', m_magSensorTileType, ')'
             endif
             write(111,'(A,ES18.10)') 'Sensor B_scale           = ', m_magSensorScale
             write(111,'(A,3ES16.8)') 'Sensor local mag dir     = ', m_magSensorDir
@@ -895,6 +1078,19 @@ module SolidBody
                 enddo
                 deallocate(out_weights)
             endif
+        endif
+        if (m_magTense%active) then
+            write(111,'(A)') '-------------------------------- MagTense ----------------------------------'
+            write(111,'(A,I0,A,L1)') 'MagTense interact_mode   = ', m_magTense%interact_mode, &
+                ', enable_grad_force = ', m_magTense%enable_grad_force
+            write(111,'(A,I0,A,I0,A,I0)') 'MagTense n_tiles         = ', m_magTense%n_tiles, &
+                ', tile_type = ', m_magTense%tile_type, ', update_stride = ', m_magTense%update_stride
+            write(111,'(A,ES18.10)') 'MagTense mag_self_R      = ', m_magTense%mag_self_R
+            write(111,'(A,3ES16.8)') 'MagTense local mag dir   = ', m_magTense%mag_dir
+            write(111,'(A,I0,A,2ES14.6)') 'MagTense magnet_type     = ', m_magTense%magnet_type, &
+                ', mu_r_ea/oa = ', m_magTense%mu_r_ea, m_magTense%mu_r_oa
+            write(111,'(A,ES14.6,A,I0)') 'MagTense max_err         = ', m_magTense%max_err, &
+                ', max_it = ', m_magTense%max_it
         endif
         write(111,'(A      )')'===================================================================='
         close(111)
@@ -965,6 +1161,142 @@ module SolidBody
         if (m_magSensorActive) call write_magnetic_sensors(time)
     end subroutine
 
+    subroutine update_magtense_bodies(t_eval)
+        implicit none
+        real(8), intent(in) :: t_eval
+        type :: TileArrayHolder
+            type(MagTile), allocatable :: tiles(:)
+            integer, allocatable :: elem_map(:)
+            real(8), allocatable :: centers(:,:), radii(:)
+        end type TileArrayHolder
+        type(TileArrayHolder), allocatable :: rod_data(:)
+        real(8), allocatable :: h_app_all(:,:), tile_m_global(:,:), b_inter(:,:), grad_b_inter(:,:,:)
+        real(8) :: b_ext(3), h_scale, m_rem, mag_self_stress, mag_ext_stress
+        logical :: need_scf
+        integer :: r, iFish, n_rods, n_total, n_seg, s, t1, t2
+
+        if (.not. m_magTense%active) return
+        n_rods = 0
+        do iFish = 1, m_nFish
+            if (VBodies(iFish)%rbm%circular_section) n_rods = n_rods + 1
+        enddo
+        if (n_rods == 0) return
+
+        if (allocated(m_magTenseRodIds)) deallocate(m_magTenseRodIds, m_magTenseStart, m_magTenseEnd)
+        allocate(m_magTenseRodIds(n_rods), m_magTenseStart(n_rods), m_magTenseEnd(n_rods), rod_data(n_rods))
+
+        m_rem = merge(1.d0, 0.d0, m_magTense%magnet_type == magnetTypeHard)
+        n_total = 0
+        r = 0
+        do iFish = 1, m_nFish
+            if (.not. VBodies(iFish)%rbm%circular_section) cycle
+            r = r + 1
+            m_magTenseRodIds(r) = iFish
+            call build_rod_magtense_tiles(VBodies(iFish)%rbm%vfife, VBodies(iFish)%rbm%xyzful, &
+                VBodies(iFish)%rbm%triad_nn, m_Lref, m_magTense%n_tiles, m_magTense%tile_type, &
+                m_magTense%magnet_type, m_magTense%mu_r_ea, m_magTense%mu_r_oa, m_rem, &
+                m_magTense%mag_dir, rod_data(r)%tiles, rod_data(r)%elem_map, &
+                rod_data(r)%centers, rod_data(r)%radii)
+            n_seg = size(rod_data(r)%tiles)
+            m_magTenseStart(r) = n_total + 1
+            m_magTenseEnd(r) = n_total + n_seg
+            n_total = n_total + n_seg
+        enddo
+        m_magTenseNumRods = n_rods
+        m_magTenseNumTiles = n_total
+
+        if (allocated(m_magTenseTiles)) deallocate(m_magTenseTiles)
+        allocate(m_magTenseTiles(n_total), h_app_all(n_total, 3))
+        h_app_all = 0.d0
+        do r = 1, n_rods
+            iFish = m_magTenseRodIds(r)
+            t1 = m_magTenseStart(r)
+            t2 = m_magTenseEnd(r)
+            m_magTenseTiles(t1:t2) = rod_data(r)%tiles
+            n_seg = t2 - t1 + 1
+            if (m_magTense%magnet_type == magnetTypeSoftConstPerm) then
+                if (vector_length(VBodies(iFish)%rbm%mag%b_const) > 0.d0 .or. &
+                    vector_length(VBodies(iFish)%rbm%mag%b_cos) > 0.d0 .or. &
+                    vector_length(VBodies(iFish)%rbm%mag%b_sin) > 0.d0 .or. &
+                    VBodies(iFish)%rbm%mag%has_gradient) then
+                    do s = 1, n_seg
+                        call magnetic_field_at(VBodies(iFish)%rbm%mag, t_eval, &
+                            rod_data(r)%centers(s,:) * m_Lref, b_ext)
+                        h_app_all(t1 + s - 1, :) = b_ext
+                    enddo
+                endif
+            elseif (m_magTense%mag_self_R > 0.d0 .and. VBodies(iFish)%rbm%magR > 0.d0 .and. &
+                    VBodies(iFish)%rbm%mag%active) then
+                h_scale = VBodies(iFish)%rbm%magR / m_magTense%mag_self_R
+                do s = 1, n_seg
+                    call magnetic_field_at(VBodies(iFish)%rbm%mag, t_eval, &
+                        rod_data(r)%centers(s,:) * m_Lref, b_ext)
+                    h_app_all(t1 + s - 1, :) = h_scale * b_ext
+                enddo
+            endif
+        enddo
+
+        need_scf = (m_magTense%magnet_type == magnetTypeSoftConstPerm .or. &
+                    abs(m_magTense%mu_r_ea - 1.d0) > 1.d-12 .or. &
+                    abs(m_magTense%mu_r_oa - 1.d0) > 1.d-12)
+        if (need_scf) then
+            if (m_magTense%interact_mode == 1) then
+                call solve_magtense_system(m_magTenseTiles, n_total, h_app_all, &
+                    m_magTense%max_err, m_magTense%max_it)
+            else
+                do r = 1, n_rods
+                    t1 = m_magTenseStart(r)
+                    t2 = m_magTenseEnd(r)
+                    call solve_magtense_system(m_magTenseTiles(t1:t2), t2 - t1 + 1, h_app_all(t1:t2,:), &
+                        m_magTense%max_err, m_magTense%max_it)
+                enddo
+            endif
+        endif
+
+        mag_self_stress = m_magTense%mag_self_R * m_denIn * m_Uref**2
+        do r = 1, n_rods
+            iFish = m_magTenseRodIds(r)
+            t1 = m_magTenseStart(r)
+            t2 = m_magTenseEnd(r)
+            n_seg = t2 - t1 + 1
+            allocate(tile_m_global(n_seg, 3))
+            do s = 1, n_seg
+                tile_m_global(s,:) = m_magTenseTiles(t1 + s - 1)%M
+            enddo
+
+            if (need_scf) then
+                if (m_magTense%magnet_type == magnetTypeSoftConstPerm) then
+                    mag_ext_stress = mag_self_stress
+                else
+                    mag_ext_stress = VBodies(iFish)%rbm%magR * m_denIn * m_Uref**2
+                endif
+                call VBodies(iFish)%rbm%vfife%update_external_moment_from_tiles( &
+                    VBodies(iFish)%rbm%mag, mag_ext_stress, VBodies(iFish)%rbm%triad_nn, &
+                    tile_m_global, rod_data(r)%elem_map)
+            endif
+
+            if (m_magTense%interact_mode == 1 .and. n_rods > 1 .and. m_magTense%mag_self_R > 0.d0 .and. &
+                VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
+                allocate(b_inter(n_seg, 3), grad_b_inter(3, 3, n_seg))
+                call evaluate_inter_cilia_loads(m_magTenseTiles, n_total, t1, t2, &
+                    rod_data(r)%centers, rod_data(r)%radii, m_Lref, &
+                    m_magTense%enable_grad_force, b_inter, grad_b_inter)
+                call VBodies(iFish)%rbm%vfife%set_mutual_magnetic( &
+                    VBodies(iFish)%rbm%mag, mag_self_stress, VBodies(iFish)%rbm%triad_nn, &
+                    tile_m_global, rod_data(r)%elem_map, b_inter, grad_b_inter, &
+                    m_magTense%enable_grad_force)
+                deallocate(b_inter, grad_b_inter)
+            else
+                call clear_mutual_magnetic(VBodies(iFish)%rbm%mag)
+            endif
+            deallocate(tile_m_global)
+        enddo
+
+        deallocate(h_app_all, rod_data)
+        m_magTenseTilesValid = .true.
+        m_magTenseNeedsUpdate = .false.
+    end subroutine update_magtense_bodies
+
     subroutine evaluate_all_rods_sensor(sensor_idx, b_total)
         implicit none
         integer, intent(in) :: sensor_idx
@@ -973,6 +1305,24 @@ module SolidBody
         integer :: iFish
 
         b_total = 0.d0
+        if (m_magSensorMode == 3) then
+            if (m_magTense%active .and. m_magTenseTilesValid) then
+                call evaluate_magtense_sensor_from_tiles(m_magTenseTiles, m_magTenseNumTiles, &
+                    m_Lref, m_magSensorScale, m_magSensorPos(:,sensor_idx), &
+                    m_magSensorAxes(:,:,sensor_idx), b_total)
+            else
+                do iFish = 1, m_nFish
+                    if (.not. VBodies(iFish)%rbm%circular_section) cycle
+                    call evaluate_rod_magtense_sensor(VBodies(iFish)%rbm%vfife, &
+                        VBodies(iFish)%rbm%xyzful, VBodies(iFish)%rbm%triad_nn, &
+                        m_Lref, m_magSensorScale, m_magSensorDir, &
+                        m_magSensorTiles, m_magSensorTileType, &
+                        m_magSensorPos(:,sensor_idx), m_magSensorAxes(:,:,sensor_idx), b_part)
+                    b_total = b_total + b_part
+                enddo
+            endif
+            return
+        endif
         do iFish = 1, m_nFish
             if (.not. VBodies(iFish)%rbm%circular_section) cycle
             call VBodies(iFish)%rbm%vfife%evaluate_sensor_field( &
@@ -1008,6 +1358,7 @@ module SolidBody
         character(len=3) :: snum
 
         if (.not. m_magSensorActive) return
+        if (m_magTense%active .and. m_magSensorMode == 3) call update_magtense_bodies(time)
         do s = 1, m_nMagSensors
             call evaluate_all_rods_sensor(s, b_cur)
             b_diff = b_cur - m_magSensorBase(:,s)
