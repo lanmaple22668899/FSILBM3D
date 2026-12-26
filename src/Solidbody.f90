@@ -1,4 +1,5 @@
 module SolidBody
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use ConstParams
     use SolidSolver
     use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights
@@ -22,7 +23,7 @@ module SolidBody
     ! Compact per-section-ring magnetic dipole spatial snapshot output (DatMag/)
     logical :: m_magOutActive = .false.
     integer :: m_magOutMode = 2, m_magOutRings = DefaultSensorRings, m_magOutAzimuth = DefaultSensorAzimuth
-    integer :: m_magOutStride = 1, m_magOutCounter = 0
+    integer :: m_magOutStride = 1
     real(8) :: m_magOutScale = 1.d0, m_magOutDir(3) = [1.d0, 0.d0, 0.d0]
     ! nFish     number of bodies
     ! ntolLBM maximum number of iterations for IB force calculation
@@ -280,8 +281,9 @@ module SolidBody
             else
                 error stop 'Invalid MagneticDipole line 1: expected 1 value (magR) or 4 values (magR mx my mz)'
             endif
-            if (ios /= 0 .or. magR < 0.d0) &
-                error stop 'Invalid MagneticDipole line 1: expected 1 value (magR) or 4 values (magR mx my mz)'
+            if (ios /= 0 .or. (.not. ieee_is_finite(magR)) .or. magR < 0.d0 .or. &
+                (.not. all(ieee_is_finite(mag_dir)))) &
+                error stop 'Invalid MagneticDipole line 1: expected finite nonnegative magR and optional direction'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
@@ -289,7 +291,8 @@ module SolidBody
             if (count_tokens(buffer) /= 3) &
                 error stop 'Invalid MagneticDipole line 2: expected 3 values b_const(1:3)'
             read(buffer, *, iostat=ios) mag_b0(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 2: expected 3 values b_const(1:3)'
+            if (ios /= 0 .or. (.not. all(ieee_is_finite(mag_b0)))) &
+                error stop 'Invalid MagneticDipole line 2: expected 3 finite values b_const(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
@@ -297,7 +300,8 @@ module SolidBody
             if (count_tokens(buffer) /= 3) &
                 error stop 'Invalid MagneticDipole line 3: expected 3 values b_cos(1:3)'
             read(buffer, *, iostat=ios) mag_bc(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 3: expected 3 values b_cos(1:3)'
+            if (ios /= 0 .or. (.not. all(ieee_is_finite(mag_bc)))) &
+                error stop 'Invalid MagneticDipole line 3: expected 3 finite values b_cos(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
@@ -305,7 +309,8 @@ module SolidBody
             if (count_tokens(buffer) /= 3) &
                 error stop 'Invalid MagneticDipole line 4: expected 3 values b_sin(1:3)'
             read(buffer, *, iostat=ios) mag_bs(1:3)
-            if (ios /= 0) error stop 'Invalid MagneticDipole line 4: expected 3 values b_sin(1:3)'
+            if (ios /= 0 .or. (.not. all(ieee_is_finite(mag_bs)))) &
+                error stop 'Invalid MagneticDipole line 4: expected 3 finite values b_sin(1:3)'
 
             call readNextData(111, buffer)
             comment = index(buffer, '!')
@@ -321,8 +326,9 @@ module SolidBody
             else
                 error stop 'Invalid MagneticDipole line 5: expected 2 values (freq phase_deg) or 5 values (freq phase_deg gx gy gz)'
             endif
-            if (ios /= 0 .or. mag_freq < 0.d0) &
-                error stop 'Invalid MagneticDipole line 5: expected 2 values (freq phase_deg) or 5 values (freq phase_deg gx gy gz)'
+            if (ios /= 0 .or. (.not. ieee_is_finite(mag_freq)) .or. mag_freq < 0.d0 .or. &
+                (.not. ieee_is_finite(mag_phase_deg)) .or. (.not. all(ieee_is_finite(phase_grad_deg)))) &
+                error stop 'Invalid MagneticDipole line 5: expected finite nonnegative freq and finite phase values'
 
             if (m_nFish > 0) then
                 do iFish = 1, m_nFish
@@ -378,8 +384,9 @@ module SolidBody
             else
                 error stop 'Invalid MagneticSensor line 2: expected 1 value (b_scale) or 4 values (b_scale mx my mz)'
             endif
-            if (ios /= 0 .or. s_scale <= 0.d0) &
-                error stop 'Invalid MagneticSensor line 2: require b_scale > 0'
+            if (ios /= 0 .or. (.not. ieee_is_finite(s_scale)) .or. s_scale <= 0.d0 .or. &
+                (.not. all(ieee_is_finite(s_dir)))) &
+                error stop 'Invalid MagneticSensor line 2: require finite b_scale > 0 and finite direction'
             col_len = vector_length(s_dir)
             if (col_len <= 1.d-12) error stop 'MagneticSensor requires a nonzero magnetization direction'
             m_magSensorScale = s_scale
@@ -408,7 +415,9 @@ module SolidBody
                 else
                     error stop 'Invalid MagneticSensor entry: expected 3 values (x y z) or 12 values (pos + 3 axis vectors)'
                 endif
-                if (ios /= 0) error stop 'Failed to parse MagneticSensor position/orientation line'
+                if (ios /= 0 .or. (.not. all(ieee_is_finite(s_pos))) .or. &
+                    (.not. all(ieee_is_finite(s_axes)))) &
+                    error stop 'Failed to parse finite MagneticSensor position/orientation line'
                 do col_idx = 1, 3
                     col_len = vector_length(s_axes(:,col_idx))
                     if (col_len <= 1.d-12) error stop 'MagneticSensor axis vector must be nonzero'
@@ -429,7 +438,6 @@ module SolidBody
         m_magOutRings = DefaultSensorRings
         m_magOutAzimuth = DefaultSensorAzimuth
         m_magOutStride = 1
-        m_magOutCounter = 0
         m_magOutScale = 1.d0
         m_magOutDir = [1.d0, 0.d0, 0.d0]
         call found_optional_keyword(111, 'MagneticOutput', has_mag_out)
@@ -485,8 +493,9 @@ module SolidBody
             else
                 error stop 'Invalid MagneticOutput line 2: expected 1 value (m_scale) or 4 values (m_scale mx my mz)'
             endif
-            if (ios /= 0 .or. o_scale < 0.d0) &
-                error stop 'Invalid MagneticOutput line 2: require m_scale >= 0'
+            if (ios /= 0 .or. (.not. ieee_is_finite(o_scale)) .or. o_scale < 0.d0 .or. &
+                (.not. all(ieee_is_finite(o_dir)))) &
+                error stop 'Invalid MagneticOutput line 2: require finite m_scale >= 0 and finite direction'
             if (o_scale == 0.d0) then
                 if (m_magSensorActive) then
                     m_magOutScale = m_magSensorScale
@@ -520,7 +529,6 @@ module SolidBody
                 m_magOutStride = o_stride
             endif
             m_magOutActive = .true.
-            m_magOutCounter = 0
         endif
         close(111)
     end subroutine read_solid_files
@@ -680,7 +688,6 @@ module SolidBody
                 call evaluate_all_rods_sensor(s, m_magSensorBase(:,s))
             enddo
         endif
-        m_magOutCounter = 0
     end subroutine Initialise_solid_bodies
 
     subroutine Initialise_(this)
@@ -1011,39 +1018,57 @@ module SolidBody
         enddo
     end subroutine write_magnetic_sensors
 
-    subroutine write_magnetic_dipoles(time, force)
+    subroutine write_magnetic_dipoles(step, time, time_delta, force)
         implicit none
+        integer, intent(in) :: step
         real(8), intent(in) :: time
+        real(8), intent(in), optional :: time_delta
         logical, intent(in), optional :: force
         integer, parameter :: nameLen = 10
         character(len=nameLen) :: fileName
         character(len=3) :: idstr
-        integer :: i, iFish, idfile, istat
+        character(len=24) :: t_str, l_str, s_str
+        integer :: iFish, idfile, istat
+        integer(8) :: slot
         logical :: do_force
 
         if (.not. m_magOutActive) return
+        if (step < 0) error stop 'write_magnetic_dipoles requires nonnegative global step'
         do_force = .false.
         if (present(force)) do_force = force
-        if (.not. do_force) then
-            m_magOutCounter = m_magOutCounter + 1
-            if (mod(m_magOutCounter, m_magOutStride) /= 0) return
+        if (.not. do_force .and. m_magOutStride > 1) then
+            if (present(time_delta) .and. time_delta > 0.d0) then
+                slot = nint((time / m_Tref) / time_delta, kind=8)
+                if (mod(slot, int(m_magOutStride, kind=8)) /= 0_8) return
+            else
+                if (mod(int(step, kind=8), int(m_magOutStride, kind=8)) /= 0_8) return
+            endif
         endif
 
         call execute_command_line('mkdir -p DatMag', exitstat=istat)
         if (istat /= 0) error stop 'Failed to create DatMag directory'
 
-        write(fileName, '(I10)') nint(time / m_Tref * 1d5)
-        fileName = adjustr(fileName)
-        do i = 1, nameLen
-            if (fileName(i:i) == ' ') fileName(i:i) = '0'
-        enddo
+        write(fileName, '(I10.10)') step
+        write(t_str, '(ES24.16)') time / m_Tref
+        write(l_str, '(ES24.16)') m_Lref
+        write(s_str, '(ES24.16)') m_magOutScale
 
         open(newunit=idfile, file='./DatMag/MagDipoles_'//trim(fileName)//'.dat', status='replace', action='write')
         if (m_magOutMode == 1) then
-            write(idfile, '(A,ES14.6,A)') 'TITLE = "MagneticDipoles mode=1 t_star=', time / m_Tref, '"'
+            write(idfile, '(A,I0,A,A,A,A,A,A,A)') &
+                'TITLE = "MagneticDipoles mode=1 step=', step, &
+                ' t_star=', trim(adjustl(t_str)), &
+                ' Lref=', trim(adjustl(l_str)), &
+                ' m_scale=', trim(adjustl(s_str)), &
+                ' m_pt=m_scale*V_i/Lref^3"'
         else
-            write(idfile, '(A,I0,A,I0,A,ES14.6,A)') 'TITLE = "MagneticDipoles mode=2 q=', m_magOutRings, &
-                ' P=', m_magOutAzimuth, ' t_star=', time / m_Tref, '"'
+            write(idfile, '(A,I0,A,I0,A,I0,A,A,A,A,A,A,A)') &
+                'TITLE = "MagneticDipoles mode=2 q=', m_magOutRings, &
+                ' P=', m_magOutAzimuth, ' step=', step, &
+                ' t_star=', trim(adjustl(t_str)), &
+                ' Lref=', trim(adjustl(l_str)), &
+                ' m_scale=', trim(adjustl(s_str)), &
+                ' m_pt=(w_k/P)*m_scale*V_i/Lref^3"'
         endif
         write(idfile, '(A)') 'VARIABLES = "node_id" "ring_id" "x" "y" "z" "mx_hat" "my_hat" "mz_hat" ' // &
             '"r_ring" "n_pts" "m_pt" "e2x" "e2y" "e2z" "e3x" "e3y" "e3z"'

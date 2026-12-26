@@ -3,8 +3,11 @@ program test_magnetic_sensor
     use VFIFEBeam, only: CircularBeam, concentric_ring_weights, vector_length, cross_product, &
                          evaluate_rod_sensor_field, write_rod_magnetic_dipoles
     use FlowCondition, only: flow, read_flow_conditions, write_information_titles
-    use FluidDomain, only: LBMblks, read_fuild_blocks, allocate_fuild_memory_blocks, initialise_fuild_blocks, FindCarrierFluidBlock
-    use LBMBlockComm, only: bluid_block_tree, blockTreeRoot, tree_collision_streaming_IBM_FEM
+    use FluidDomain, only: LBMblks, read_fuild_blocks, allocate_fuild_memory_blocks, initialise_fuild_blocks, &
+                           FindCarrierFluidBlock, check_is_continue, write_continue_blocks, &
+                           update_volume_force_blocks, calculate_macro_quantities_blocks
+    use LBMBlockComm, only: bluid_block_tree, blockTreeRoot, tree_collision_streaming_IBM_FEM, &
+                            tree_set_boundary_conditions_block
     use SolidBody, only: VBodies, m_nGroup, read_solid_files, allocate_solid_memory, calculate_reference_params, &
                          set_solidbody_parameters, initialise_solid_bodies, write_magnetic_sensor_titles, &
                          write_magnetic_sensors, write_magnetic_dipoles
@@ -28,6 +31,16 @@ program test_magnetic_sensor
             call run_fsi_case(2, 'snap_m2.dat')
         case ('compare')
             call compare_fsi_snapshots()
+        case ('highfreq')
+            call test_highfreq_no_overwrite()
+        case ('restart_cont')
+            call test_restart_continuous()
+        case ('restart_resume')
+            call test_restart_resumed()
+        case ('bad_nan')
+            call test_bad_scale('NaN')
+        case ('bad_neg')
+            call test_bad_scale('-0.12')
         case default
             error stop 'Unknown test_magnetic_sensor subcommand'
         end select
@@ -419,7 +432,7 @@ contains
         call initialise_fuild_blocks(0.d0)
         call write_information_titles(m_nGroup)
         call write_magnetic_sensor_titles(0)
-        call write_magnetic_dipoles(0.d0, force=.true.)
+        call write_magnetic_dipoles(0, 0.d0, flow%timeBodyDelta, force=.true.)
 
         dt = LBMblks(blockTreeRoot)%dh
         t = 0.d0
@@ -429,9 +442,317 @@ contains
             tc = 0.d0; ts = 0.d0; ti = 0.d0; tf = 0.d0
             call tree_collision_streaming_IBM_FEM(blockTreeRoot, tc, ts, ti, tf)
             call write_magnetic_sensors(t)
-            call write_magnetic_dipoles(t)
+            call write_magnetic_dipoles(step, t, flow%timeBodyDelta)
         enddo
     end subroutine run_short_fsi
+
+    subroutine test_highfreq_no_overwrite()
+        character(len=*), parameter :: mesh = 'tmp_hf_cilia.dat'
+        character(len=40) :: inflow
+        real(8) :: tc, ts, ti, tf, t, dt, t_parsed, l_parsed, s_parsed
+        integer :: step, u, ios, s_int
+        character(len=48) :: fname
+        character(len=512) :: title
+        logical :: exists
+        real(8), parameter :: g(3) = 0.d0
+        real(8) :: z_tip0, z_tip
+
+        inflow = 'tmp_hf_inflow.dat'
+
+        call execute_command_line('rm -rf DatMag DatInfo')
+        call execute_command_line('mkdir -p DatInfo DatMag')
+        call write_chain_mesh(mesh, 20, 10.d0)
+        call write_custom_inflow(inflow, mesh, 0, 2, 62500.d0, 2.d-6, 1, '1.0')
+
+        call read_flow_conditions(inflow)
+        call read_solid_files(inflow)
+        call read_fuild_blocks(inflow)
+        call bluid_block_tree()
+        call allocate_solid_memory(flow%Asfac, flow%Lchod, flow%Lspan, flow%AR, flow%LrefType, flow%Lref)
+        call allocate_fuild_memory_blocks(1)
+        call calculate_reference_params(flow)
+        call set_solidbody_parameters(flow%denIn, flow%uvwIn, LBMblks(blockTreeRoot)%BndConds, &
+            flow%Aref, flow%Eref, flow%Fref, flow%Lref, flow%Pref, flow%Tref, flow%Uref, flow%ntolLBM, flow%dtolLBM)
+        call initialise_solid_bodies(0.d0, g)
+        call FindCarrierFluidBlock()
+        call initialise_fuild_blocks(0.d0)
+        call write_information_titles(m_nGroup)
+        call write_magnetic_sensor_titles(0)
+
+        dt = LBMblks(blockTreeRoot)%dh
+        t = 0.d0
+        call write_magnetic_dipoles(0, t, flow%timeBodyDelta, force=.true.)
+        z_tip0 = VBodies(1)%rbm%xyzful(VBodies(1)%rbm%nND, 3) / flow%Lref
+        do step = 1, 4
+            t = t + dt
+            LBMblks(:)%blktime = t
+            tc = 0.d0; ts = 0.d0; ti = 0.d0; tf = 0.d0
+            call tree_collision_streaming_IBM_FEM(blockTreeRoot, tc, ts, ti, tf)
+            call calculate_macro_quantities_blocks()
+            call write_magnetic_dipoles(step, t, flow%timeBodyDelta)
+        enddo
+
+        do step = 0, 4
+            write(fname, '(A,I10.10,A)') './DatMag/MagDipoles_', step, '.dat'
+            inquire(file=trim(fname), exist=exists)
+            if (.not. exists) error stop 'High-frequency dipole snapshot missing (overwritten?)'
+            open(newunit=u, file=trim(fname), status='old', action='read', iostat=ios)
+            if (ios /= 0) error stop 'Failed to open high-frequency dipole snapshot'
+            read(u, '(A)') title
+            close(u)
+            call parse_title_kv_int(title, 'step=', s_int)
+            call parse_title_kv_real(title, 't_star=', t_parsed)
+            call parse_title_kv_real(title, 'Lref=', l_parsed)
+            call parse_title_kv_real(title, 'm_scale=', s_parsed)
+            if (s_int /= step) error stop 'High-frequency snapshot TITLE step mismatch'
+            if (abs(t_parsed - dble(step) * 2.d-6) > 1.d-13) error stop 'High-frequency snapshot t_star mismatch'
+            if (abs(l_parsed - flow%Lref) > 1.d-12) error stop 'High-frequency snapshot Lref mismatch'
+            if (abs(s_parsed - 1.d0) > 1.d-12) error stop 'High-frequency snapshot m_scale mismatch'
+        enddo
+
+        ! Verify step 0 retains initial t*=0 position
+        open(newunit=u, file='./DatMag/MagDipoles_0000000000.dat', status='old', action='read')
+        read(u, '(A)') title
+        read(u, '(A)') title
+        read(u, '(A)') title
+        do step = 1, (VBodies(1)%rbm%nND - 1) * 8 + 1
+            read(u, '(A)') title
+        enddo
+        read(title, *) s_int, ios, t_parsed, l_parsed, z_tip
+        close(u)
+        if (abs(z_tip - z_tip0) > 1.d-11) error stop 'Initial t*=0 snapshot geometry was overwritten'
+        write(*,'(A)') 'Dipole output test [highfreq] passed: 5 distinct files (0000000000..0000000004), exact TITLE metadata'
+    end subroutine test_highfreq_no_overwrite
+
+    subroutine test_restart_continuous()
+        character(len=*), parameter :: mesh = 'tmp_rst_cilia.dat'
+        character(len=40) :: inflow
+        real(8) :: tc, ts, ti, tf, t, dt, body_delta
+        integer :: step, k
+        logical :: exists
+        character(len=48) :: fname
+        real(8), parameter :: g(3) = 0.d0
+
+        inflow = 'tmp_rst_cont.dat'
+
+        call execute_command_line('rm -rf DatMag DatInfo DatContinue')
+        call execute_command_line('mkdir -p DatInfo DatMag DatContinue')
+        call write_chain_mesh(mesh, 20, 10.d0)
+        ! Lref=10, Uref=0.02 -> Tref=500; dh=0.125 -> dt/Tref = 2.5e-4
+        body_delta = 0.125d0 / 500.d0
+        call write_custom_inflow(inflow, mesh, 0, 0, 500.d0, body_delta, 2, '1.0')
+
+        call read_flow_conditions(inflow)
+        call read_solid_files(inflow)
+        call read_fuild_blocks(inflow)
+        call bluid_block_tree()
+        call allocate_solid_memory(flow%Asfac, flow%Lchod, flow%Lspan, flow%AR, flow%LrefType, flow%Lref)
+        call allocate_fuild_memory_blocks(1)
+        call calculate_reference_params(flow)
+        call set_solidbody_parameters(flow%denIn, flow%uvwIn, LBMblks(blockTreeRoot)%BndConds, &
+            flow%Aref, flow%Eref, flow%Fref, flow%Lref, flow%Pref, flow%Tref, flow%Uref, flow%ntolLBM, flow%dtolLBM)
+        call initialise_solid_bodies(0.d0, g)
+        call FindCarrierFluidBlock()
+        call initialise_fuild_blocks(0.d0)
+        call write_information_titles(m_nGroup)
+        call write_magnetic_sensor_titles(0)
+        call update_volume_force_blocks()
+        call tree_set_boundary_conditions_block(blockTreeRoot)
+        call calculate_macro_quantities_blocks()
+
+        dt = LBMblks(blockTreeRoot)%dh
+        t = 0.d0
+        call write_magnetic_dipoles(0, t, flow%timeBodyDelta, force=.true.)
+        do step = 1, 6
+            t = t + dt
+            LBMblks(:)%blktime = t
+            tc = 0.d0; ts = 0.d0; ti = 0.d0; tf = 0.d0
+            call tree_collision_streaming_IBM_FEM(blockTreeRoot, tc, ts, ti, tf)
+            call calculate_macro_quantities_blocks()
+            if (step == 3) then
+                call write_continue_blocks(step, t / flow%Tref)
+                call execute_command_line('cp ./DatContinue/continue0* ./DatContinue/continue')
+            endif
+            call write_magnetic_dipoles(step, t, flow%timeBodyDelta)
+        enddo
+
+        do k = 0, 6
+            write(fname, '(A,I10.10,A)') './DatMag/MagDipoles_', k, '.dat'
+            inquire(file=trim(fname), exist=exists)
+            if (mod(k, 2) == 0 .and. .not. exists) error stop 'Continuous stride=2 run missing even-step dipole file'
+            if (mod(k, 2) /= 0 .and. exists) error stop 'Continuous stride=2 run wrote unexpected odd-step dipole file'
+        enddo
+        call execute_command_line('cp ./DatMag/MagDipoles_0000000004.dat ./cont_04.dat')
+        call execute_command_line('cp ./DatMag/MagDipoles_0000000006.dat ./cont_06.dat')
+        write(*,'(A)') 'Dipole output test [restart_cont] passed: steps {0,2,4,6} written, checkpoint saved at step 3'
+    end subroutine test_restart_continuous
+
+    subroutine test_restart_resumed()
+        character(len=*), parameter :: mesh = 'tmp_rst_cilia.dat'
+        character(len=40) :: inflow
+        real(8) :: tc, ts, ti, tf, t, start_time, dt, body_delta
+        integer :: step, k, stat4, stat6
+        logical :: exists
+        character(len=48) :: fname
+        real(8), parameter :: g(3) = 0.d0
+
+        inflow = 'tmp_rst_res.dat'
+
+        call execute_command_line('rm -rf DatMag && mkdir -p DatMag')
+        body_delta = 0.125d0 / 500.d0
+        call write_custom_inflow(inflow, mesh, 1, 0, 500.d0, body_delta, 2, '1.0')
+
+        call read_flow_conditions(inflow)
+        call read_solid_files(inflow)
+        call read_fuild_blocks(inflow)
+        call bluid_block_tree()
+        call allocate_solid_memory(flow%Asfac, flow%Lchod, flow%Lspan, flow%AR, flow%LrefType, flow%Lref)
+        call allocate_fuild_memory_blocks(1)
+        call calculate_reference_params(flow)
+        call set_solidbody_parameters(flow%denIn, flow%uvwIn, LBMblks(blockTreeRoot)%BndConds, &
+            flow%Aref, flow%Eref, flow%Fref, flow%Lref, flow%Pref, flow%Tref, flow%Uref, flow%ntolLBM, flow%dtolLBM)
+        call initialise_solid_bodies(0.d0, g)
+        call FindCarrierFluidBlock()
+        call initialise_fuild_blocks(0.d0)
+        call check_is_continue(step, start_time, flow%isConCmpt)
+        if (step /= 3) error stop 'Expected checkpoint step == 3 on restart'
+        call write_information_titles(m_nGroup)
+        call write_magnetic_sensor_titles(flow%isConCmpt)
+        call update_volume_force_blocks()
+        call tree_set_boundary_conditions_block(blockTreeRoot)
+        call calculate_macro_quantities_blocks()
+
+        dt = LBMblks(blockTreeRoot)%dh
+        t = start_time * flow%Tref
+        if (flow%isConCmpt == 0) call write_magnetic_dipoles(step, t, flow%timeBodyDelta, force=.true.)
+        do k = 1, 3
+            t = t + dt
+            step = step + 1
+            LBMblks(:)%blktime = t
+            tc = 0.d0; ts = 0.d0; ti = 0.d0; tf = 0.d0
+            call tree_collision_streaming_IBM_FEM(blockTreeRoot, tc, ts, ti, tf)
+            call calculate_macro_quantities_blocks()
+            call write_magnetic_dipoles(step, t, flow%timeBodyDelta)
+        enddo
+
+        do k = 0, 6
+            write(fname, '(A,I10.10,A)') './DatMag/MagDipoles_', k, '.dat'
+            inquire(file=trim(fname), exist=exists)
+            if ((k == 4 .or. k == 6) .and. .not. exists) error stop 'Restarted stride=2 run missing step 4 or 6'
+            if ((k /= 4 .and. k /= 6) .and. exists) error stop 'Restarted stride=2 run wrote unexpected step'
+        enddo
+        call execute_command_line('cmp -s ./DatMag/MagDipoles_0000000004.dat ./cont_04.dat', exitstat=stat4)
+        call execute_command_line('cmp -s ./DatMag/MagDipoles_0000000006.dat ./cont_06.dat', exitstat=stat6)
+        if (stat4 /= 0 .or. stat6 /= 0) error stop 'Restarted dipole snapshots differ from continuous run'
+        write(*,'(A)') 'Dipole output test [restart_resume] passed: steps {4,6} exact byte-identical match to continuous run'
+    end subroutine test_restart_resumed
+
+    subroutine test_bad_scale(scale_str)
+        character(len=*), intent(in) :: scale_str
+        character(len=*), parameter :: mesh = 'tmp_bad_cilia.dat', inflow = 'tmp_bad_inflow.dat'
+        call write_chain_mesh(mesh, 20, 10.d0)
+        call write_custom_inflow(inflow, mesh, 0, 0, 500.d0, 2.5d-4, 1, scale_str)
+        call read_solid_files(inflow)
+    end subroutine test_bad_scale
+
+    subroutine parse_title_kv_int(line, key, val)
+        character(len=*), intent(in) :: line, key
+        integer, intent(out) :: val
+        integer :: p, ios
+        p = index(line, key)
+        if (p <= 0) then
+            write(*,*) 'Missing integer key in dipole TITLE: ', key
+            error stop 'Missing integer key in dipole TITLE'
+        endif
+        read(line(p + len(key):), *, iostat=ios) val
+        if (ios /= 0) then
+            write(*,*) 'Failed to parse integer key in dipole TITLE: ', key
+            error stop 'Failed to parse integer key in dipole TITLE'
+        endif
+    end subroutine parse_title_kv_int
+
+    subroutine parse_title_kv_real(line, key, val)
+        character(len=*), intent(in) :: line, key
+        real(8), intent(out) :: val
+        integer :: p, ios
+        p = index(line, key)
+        if (p <= 0) then
+            write(*,*) 'Missing real key in dipole TITLE: ', key
+            error stop 'Missing real key in dipole TITLE'
+        endif
+        read(line(p + len(key):), *, iostat=ios) val
+        if (ios /= 0) then
+            write(*,*) 'Failed to parse real key in dipole TITLE: ', key
+            error stop 'Failed to parse real key in dipole TITLE'
+        endif
+    end subroutine parse_title_kv_real
+
+    subroutine write_custom_inflow(path, mesh, is_cont, tref_type, tref_val, body_delta, stride_val, scale_str)
+        character(len=*), intent(in) :: path, mesh, scale_str
+        integer, intent(in) :: is_cont, tref_type, stride_val
+        real(8), intent(in) :: tref_val, body_delta
+        integer :: u
+        open(newunit=u, file=path, status='replace', action='write')
+        write(u,'(A)') 'Parallel'
+        write(u,'(A)') '1'
+        write(u,'(A)') 'EndParallel'
+        write(u,'(A)') 'FlowCondition'
+        write(u,'(I0,A)') is_cont, ' 1'
+        write(u,'(A)') '0.01 0.01'
+        write(u,'(A)') '0 0.01'
+        write(u,'(A,ES18.10,A)') '1 ', body_delta, ' 1'
+        write(u,'(A)') '20 1'
+        write(u,'(A)') '0.02 0 0'
+        write(u,'(A)') '0 0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '1 10'
+        write(u,'(I0,1X,ES18.10)') tref_type, tref_val
+        write(u,'(A)') '0 0.02'
+        write(u,'(A)') '4 1e-3'
+        write(u,'(A)') '1'
+        write(u,'(A)') 'ENDFlowCondition'
+        write(u,'(A)') 'FluidBlocks'
+        write(u,'(A)') '1'
+        write(u,'(A)') '1 1 0 0'
+        write(u,'(A)') '49 33 97'
+        write(u,'(A)') '0.125 -2 -2 0'
+        write(u,'(A)') '101 103 302 302 201 302'
+        write(u,'(A)') '0 0 0 0 0 0 0 0 0 0'
+        write(u,'(A)') 'ENDFluidBlocks'
+        write(u,'(A)') 'SolidBody'
+        write(u,'(A)') '0.03'
+        write(u,'(A)') '1 1'
+        write(u,'(A)') '1 1 1 1'
+        write(u,'(A)') trim(mesh)
+        write(u,'(A)') '3 2 32 4'
+        write(u,'(A)') '1 1 1'
+        write(u,'(A)') '1 1 1'
+        write(u,'(A)') '1.2 0.3'
+        write(u,'(A)') '2000 0.1'
+        write(u,'(A)') '0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') '0 0 0'
+        write(u,'(A)') 'ENDSolidBody'
+        write(u,'(A)') 'MagneticSensor'
+        write(u,'(A)') '2 8 64'
+        write(u,'(A)') '1.0 1 0 0'
+        write(u,'(A)') '1'
+        write(u,'(A)') '0.35 0.0 -0.25'
+        write(u,'(A)') 'ENDMagneticSensor'
+        write(u,'(A)') 'MagneticOutput'
+        write(u,'(A)') '0'
+        write(u,'(A)') trim(scale_str)
+        write(u,'(I0)') stride_val
+        write(u,'(A)') 'ENDMagneticOutput'
+        close(u)
+    end subroutine write_custom_inflow
 
     subroutine write_chain_mesh(path, nel, length)
         character(len=*), intent(in) :: path

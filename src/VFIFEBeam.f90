@@ -424,7 +424,10 @@ contains
         n = size(this%length) + 1
         if (size(position,1) /= n .or. size(frame,3) /= n) &
             error stop 'Array size mismatch in evaluate_rod_sensor_field'
-        if (b_scale < 0.d0) error stop 'Magnetic sensor b_scale must be nonnegative'
+        if ((.not. ieee_is_finite(b_scale)) .or. b_scale < 0.d0) &
+            error stop 'Magnetic sensor b_scale must be finite and nonnegative'
+        if (.not. all(ieee_is_finite(mag_dir_local))) &
+            error stop 'Magnetic sensor magnetization direction must be finite'
         if (mode /= 1 .and. mode /= 2) error stop 'Magnetic sensor mode must be 1 (point) or 2 (section rings)'
 
         dir_len = vector_length(mag_dir_local)
@@ -530,8 +533,12 @@ contains
         n = size(this%length) + 1
         if (size(position,1) /= n .or. size(frame,3) /= n) &
             error stop 'Array size mismatch in write_rod_magnetic_dipoles'
-        if (l_ref <= 0.d0) error stop 'Magnetic dipole output requires l_ref > 0'
-        if (m_scale < 0.d0) error stop 'Magnetic dipole output m_scale must be nonnegative'
+        if ((.not. ieee_is_finite(l_ref)) .or. l_ref <= 0.d0) &
+            error stop 'Magnetic dipole output requires finite l_ref > 0'
+        if ((.not. ieee_is_finite(m_scale)) .or. m_scale < 0.d0) &
+            error stop 'Magnetic dipole output m_scale must be finite and nonnegative'
+        if (.not. all(ieee_is_finite(mag_dir_local))) &
+            error stop 'Magnetic dipole output magnetization direction must be finite'
         if (mode /= 1 .and. mode /= 2) error stop 'Magnetic dipole output mode must be 1 (point) or 2 (section rings)'
 
         dir_len = vector_length(mag_dir_local)

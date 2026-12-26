@@ -1,6 +1,7 @@
 ! Standalone VFIFE solid-only driver linking only VFIFEBeam.o and SolidSolver.o
 ! (zero fluid, LBM, or IBM dependencies).
 program solid_driver
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use SolidSolver, only: BeamSolver, BodyModelVFIFE, Set_SolidSolver_Params
     use VFIFEBeam, only: evaluate_magnetic_loads, vector_length
     implicit none
@@ -31,6 +32,7 @@ program solid_driver
     integer :: sens_unit, dip_unit
     logical :: write_sens, write_dip
     character(len=8) :: step_tag
+    character(len=24) :: l_str, s_str
 
     real(8), parameter :: zeros(3) = 0.d0
     type(BeamSolver) :: beam
@@ -68,6 +70,16 @@ program solid_driver
 
     if (dt <= 0.d0 .or. nsteps < 0 .or. output_every < 1) &
         error stop 'Invalid time-stepping parameters: require dt>0, nsteps>=0, output_every>=1'
+    if ((.not. ieee_is_finite(magR)) .or. magR < 0.d0) &
+        error stop 'magR must be finite and nonnegative'
+    if (sensor_mode == 1 .or. sensor_mode == 2) then
+        if ((.not. ieee_is_finite(sensor_Bscale)) .or. sensor_Bscale <= 0.d0) &
+            error stop 'sensor_Bscale must be finite and positive'
+        if ((.not. all(ieee_is_finite(sensor_mag_dir))) .or. &
+            (.not. all(ieee_is_finite(sensor_pos))) .or. &
+            (.not. all(ieee_is_finite(sensor_axes)))) &
+            error stop 'sensor_mag_dir, sensor_pos, and sensor_axes must be finite'
+    endif
 
     ! Configure and initialise standalone VFIFE circular beam solver.
     call Set_SolidSolver_Params(dampK, dampM)
@@ -117,13 +129,17 @@ program solid_driver
         endif
         if (dipole_mode == 2 .and. (dipole_rings < 1 .or. dipole_azimuth < 3)) &
             error stop 'dipole_mode=2 requires dipole_rings >= 1 and dipole_azimuth >= 3'
-        if (dipole_scale <= 0.d0) then
+        if ((.not. ieee_is_finite(dipole_scale)) .or. dipole_scale < 0.d0) &
+            error stop 'dipole_scale must be finite and nonnegative (use 0 to inherit)'
+        if (dipole_scale == 0.d0) then
             if (sensor_mode == 1 .or. sensor_mode == 2) then
                 dipole_scale = sensor_Bscale
             else
                 dipole_scale = 1.d0
             endif
         endif
+        if (.not. all(ieee_is_finite(dipole_mag_dir))) &
+            error stop 'dipole_mag_dir must be finite'
         if (vector_length(dipole_mag_dir) <= 1.d-12) then
             if (sensor_mode == 1 .or. sensor_mode == 2) then
                 dipole_mag_dir = sensor_mag_dir
@@ -131,14 +147,18 @@ program solid_driver
                 dipole_mag_dir = mag_dir
             endif
         endif
-        if (vector_length(dipole_mag_dir) <= 1.d-12) &
-            error stop 'dipole_mag_dir must be nonzero'
+        if (.not. all(ieee_is_finite(dipole_mag_dir)) .or. vector_length(dipole_mag_dir) <= 1.d-12) &
+            error stop 'dipole_mag_dir must be finite and nonzero'
+        write(l_str, '(ES24.16)') Lref
+        write(s_str, '(ES24.16)') dipole_scale
         open(newunit=dip_unit, file=trim(dipole_file), status='replace', action='write')
         if (dipole_mode == 1) then
-            write(dip_unit,'(A)') 'TITLE = "MagneticDipoles mode=1"'
+            write(dip_unit,'(A,A,A,A,A)') 'TITLE = "MagneticDipoles mode=1 Lref=', trim(adjustl(l_str)), &
+                ' m_scale=', trim(adjustl(s_str)), ' m_pt=m_scale*V_i/Lref^3"'
         else
-            write(dip_unit,'(A,I0,A,I0,A)') 'TITLE = "MagneticDipoles mode=2 q=', dipole_rings, &
-                ' P=', dipole_azimuth, '"'
+            write(dip_unit,'(A,I0,A,I0,A,A,A,A,A)') 'TITLE = "MagneticDipoles mode=2 q=', dipole_rings, &
+                ' P=', dipole_azimuth, ' Lref=', trim(adjustl(l_str)), &
+                ' m_scale=', trim(adjustl(s_str)), ' m_pt=(w_k/P)*m_scale*V_i/Lref^3"'
         endif
         write(dip_unit,'(A)') 'VARIABLES = "node_id" "ring_id" "x" "y" "z" "mx_hat" "my_hat" "mz_hat" ' // &
             '"r_ring" "n_pts" "m_pt" "e2x" "e2y" "e2z" "e3x" "e3y" "e3z"'

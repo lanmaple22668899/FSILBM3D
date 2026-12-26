@@ -64,7 +64,12 @@ test-vfife: $(COREOBJ) $(COBJ)
 		../test_magnetic_sensor fsi_off && \
 		../test_magnetic_sensor fsi_m1 && \
 		../test_magnetic_sensor fsi_m2 && \
-		../test_magnetic_sensor compare
+		../test_magnetic_sensor compare && \
+		../test_magnetic_sensor highfreq && \
+		../test_magnetic_sensor restart_cont && \
+		../test_magnetic_sensor restart_resume && \
+		! ../test_magnetic_sensor bad_nan && \
+		! ../test_magnetic_sensor bad_neg
 
 FSILBM3D : $(OBJ) $(COBJ) #$(CPPOBJ)
 	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(COBJ)
