@@ -8,7 +8,7 @@ module VFIFEBeam
     private
     public :: CircularBeam, SubstepImpedance, MagneticDipole, cross_product, vector_length, &
               make_frame, orthonormalise_frame, rotation_vector, magnetic_field_at, evaluate_magnetic_loads, &
-              concentric_ring_weights, evaluate_rod_sensor_field
+              concentric_ring_weights, evaluate_rod_sensor_field, write_rod_magnetic_dipoles
 
     type :: CircularBeam
         real(8) :: area, second_moment, young, shear, density, max_step, largest_eigen
@@ -19,6 +19,7 @@ module VFIFEBeam
         procedure :: internal_loads
         procedure :: advance
         procedure :: evaluate_sensor_field => evaluate_rod_sensor_field
+        procedure :: write_magnetic_dipoles => write_rod_magnetic_dipoles
     end type CircularBeam
 
     type :: MagneticDipole
@@ -511,6 +512,76 @@ contains
 
         b_sensor = matmul(transpose(sensor_axes), inv_four_pi * [bx, by, bz])
     end subroutine evaluate_rod_sensor_field
+
+    subroutine write_rod_magnetic_dipoles(this, unit_id, zone_title, position, frame, l_ref, m_scale, &
+                                          mag_dir_local, mode, n_rings, n_azimuth)
+        class(CircularBeam), intent(in) :: this
+        integer, intent(in) :: unit_id, mode, n_rings, n_azimuth
+        character(len=*), intent(in) :: zone_title
+        real(8), intent(in) :: position(:,:), frame(:,:,:)
+        real(8), intent(in) :: l_ref, m_scale, mag_dir_local(3)
+        real(8) :: mhat(3), dir_len, radius, inv_lref, inv_lref3, r_ring, m_node, m_pt
+        real(8) :: pos_nd(3), m_dir(3), e2(3), e3(3)
+        real(8) :: vol_node(size(position,1))
+        real(8), allocatable :: weights(:)
+        integer :: n, e, i, k, n_rows
+
+        if (.not. allocated(this%length)) error stop 'Call CircularBeam%initialise before write_rod_magnetic_dipoles'
+        n = size(this%length) + 1
+        if (size(position,1) /= n .or. size(frame,3) /= n) &
+            error stop 'Array size mismatch in write_rod_magnetic_dipoles'
+        if (l_ref <= 0.d0) error stop 'Magnetic dipole output requires l_ref > 0'
+        if (m_scale < 0.d0) error stop 'Magnetic dipole output m_scale must be nonnegative'
+        if (mode /= 1 .and. mode /= 2) error stop 'Magnetic dipole output mode must be 1 (point) or 2 (section rings)'
+
+        dir_len = vector_length(mag_dir_local)
+        if (dir_len <= 1.d-12) error stop 'Magnetic dipole output requires a nonzero magnetization direction'
+        mhat = mag_dir_local / dir_len
+        radius = sqrt(this%area / acos(-1.d0))
+        inv_lref = 1.d0 / l_ref
+        inv_lref3 = inv_lref * inv_lref * inv_lref
+
+        vol_node = 0.d0
+        do e = 1, n - 1
+            vol_node(e)   = vol_node(e)   + 0.5d0 * this%area * this%length(e)
+            vol_node(e+1) = vol_node(e+1) + 0.5d0 * this%area * this%length(e)
+        enddo
+
+        if (mode == 1) then
+            n_rows = n
+            write(unit_id, '(A,A,A,I0,A)') 'ZONE T="', trim(zone_title), '", I=', n_rows, ', DATAPACKING=POINT'
+            do i = 1, n
+                pos_nd = position(i,1:3) * inv_lref
+                m_dir = matmul(frame(:,:,i), mhat)
+                e2 = frame(:,2,i)
+                e3 = frame(:,3,i)
+                m_pt = m_scale * vol_node(i) * inv_lref3
+                write(unit_id, '(I6,1X,I4,1X,7ES22.12,1X,I6,1X,7ES22.12)') &
+                    i, 0, pos_nd(1:3), m_dir(1:3), 0.d0, 1, m_pt, e2(1:3), e3(1:3)
+            enddo
+        else
+            if (n_rings < 1 .or. n_azimuth < 3) &
+                error stop 'Magnetic dipole output section mode requires n_rings >= 1 and n_azimuth >= 3'
+            allocate(weights(n_rings))
+            call concentric_ring_weights(n_rings, weights)
+            n_rows = n * n_rings
+            write(unit_id, '(A,A,A,I0,A)') 'ZONE T="', trim(zone_title), '", I=', n_rows, ', DATAPACKING=POINT'
+            do i = 1, n
+                pos_nd = position(i,1:3) * inv_lref
+                m_dir = matmul(frame(:,:,i), mhat)
+                e2 = frame(:,2,i)
+                e3 = frame(:,3,i)
+                m_node = m_scale * vol_node(i) * inv_lref3
+                do k = 1, n_rings
+                    r_ring = (radius * inv_lref) * dble(k) / dble(n_rings)
+                    m_pt = (weights(k) / dble(n_azimuth)) * m_node
+                    write(unit_id, '(I6,1X,I4,1X,7ES22.12,1X,I6,1X,7ES22.12)') &
+                        i, k, pos_nd(1:3), m_dir(1:3), r_ring, n_azimuth, m_pt, e2(1:3), e3(1:3)
+                enddo
+            enddo
+            deallocate(weights)
+        endif
+    end subroutine write_rod_magnetic_dipoles
 
     pure subroutine evaluate_substep_impedance(imp, velocity, imp_load)
         type(SubstepImpedance), intent(in) :: imp

@@ -1,7 +1,7 @@
 module SolidBody
     use ConstParams
     use SolidSolver
-    use VFIFEBeam, only: cross_product, vector_length
+    use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights
     implicit none
     private
     ! Immersed boundary method parameters
@@ -19,6 +19,11 @@ module SolidBody
     integer :: m_nMagSensors = 0
     real(8) :: m_magSensorScale = 1.d0, m_magSensorDir(3) = [1.d0, 0.d0, 0.d0]
     real(8), allocatable :: m_magSensorPos(:,:), m_magSensorAxes(:,:,:), m_magSensorBase(:,:)
+    ! Compact per-section-ring magnetic dipole spatial snapshot output (DatMag/)
+    logical :: m_magOutActive = .false.
+    integer :: m_magOutMode = 2, m_magOutRings = DefaultSensorRings, m_magOutAzimuth = DefaultSensorAzimuth
+    integer :: m_magOutStride = 1, m_magOutCounter = 0
+    real(8) :: m_magOutScale = 1.d0, m_magOutDir(3) = [1.d0, 0.d0, 0.d0]
     ! nFish     number of bodies
     ! ntolLBM maximum number of iterations for IB force calculation
     ! dtolIBM   tolerance for IB force calculation
@@ -26,7 +31,7 @@ module SolidBody
     public :: VBodies,read_solid_files,allocate_solid_memory,Initialise_solid_bodies,Write_solid_v_bodies,FSInteraction_force, &
               SyncSubstepImpedanceForce,Calculate_Solid_params,Solver,Write_solid_cont,Read_solid_cont,write_solid_field, &
               Write_solid_Check, write_solid_Information,calculate_reference_params,set_solidbody_parameters, &
-              write_magnetic_sensor_titles, write_magnetic_sensors
+              write_magnetic_sensor_titles, write_magnetic_sensors, write_magnetic_dipoles
     type :: VirtualBody
         type(BeamSolver):: rbm
         ! vitural body in which fluid ID
@@ -96,8 +101,10 @@ module SolidBody
         character(LEN=256):: buffer
         real(8):: dampK,dampM,magR,mag_dir(3),mag_b0(3),mag_bc(3),mag_bs(3),mag_freq,mag_phase_deg,phase_grad_deg(3)
         real(8):: s_scale, s_dir(3), s_pos(3), s_axes(3,3), col_len
-        integer:: isKB, s_idx, col_idx
-        logical:: has_mag, has_sensor
+        real(8):: o_scale, o_dir(3)
+        integer:: isKB, s_idx, col_idx, o_mode, o_rings, o_azimuth, o_stride, ch_idx, ch_code
+        logical:: has_mag, has_sensor, has_mag_out
+        character(len=256):: tok_lower
         integer:: iFish,ifishGroup,t_ring_points,t_cap_bands,ios,comment,ntok
         character(LEN=40) :: t_FEmeshName,keywordstr
         integer:: t_iBodyModel,t_iBodyType,t_isMotionGiven(6)
@@ -416,6 +423,105 @@ module SolidBody
             enddo
             m_magSensorActive = .true.
         endif
+        ! Optional MagneticOutput section (compact per-section-ring dipole snapshot output to ./DatMag/)
+        m_magOutActive = .false.
+        m_magOutMode = 2
+        m_magOutRings = DefaultSensorRings
+        m_magOutAzimuth = DefaultSensorAzimuth
+        m_magOutStride = 1
+        m_magOutCounter = 0
+        m_magOutScale = 1.d0
+        m_magOutDir = [1.d0, 0.d0, 0.d0]
+        call found_optional_keyword(111, 'MagneticOutput', has_mag_out)
+        if (has_mag_out) then
+            if (m_nFish <= 0 .or. .not. any(VBodies(:)%rbm%circular_section)) &
+                error stop 'MagneticOutput requires at least one circular VFIFE/cylinder body'
+            ! Line 1: mode [n_rings n_azimuth] (0 inherits from MagneticSensor)
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            o_rings = DefaultSensorRings
+            o_azimuth = DefaultSensorAzimuth
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) o_mode
+                if (ios /= 0 .or. (o_mode /= 0 .and. o_mode /= 1 .and. o_mode /= 2)) &
+                    error stop 'Invalid MagneticOutput line 1: expected mode 0, 1, or 2'
+            elseif (ntok == 3) then
+                read(buffer, *, iostat=ios) o_mode, o_rings, o_azimuth
+                if (ios /= 0 .or. (o_mode /= 1 .and. o_mode /= 2)) &
+                    error stop 'Invalid MagneticOutput line 1: 3-value form requires mode 1 or 2'
+                if (o_rings < 1 .or. o_azimuth < 3) &
+                    error stop 'Invalid MagneticOutput discretization: require n_rings >= 1 and n_azimuth >= 3'
+            else
+                error stop 'Invalid MagneticOutput line 1: expected 1 integer (mode) or 3 integers (mode n_rings n_azimuth)'
+            endif
+            if (o_mode == 0) then
+                if (.not. m_magSensorActive) &
+                    error stop 'MagneticOutput mode 0 requires an active MagneticSensor section'
+                m_magOutMode = m_magSensorMode
+                m_magOutRings = m_magSensorRings
+                m_magOutAzimuth = m_magSensorAzimuth
+            else
+                m_magOutMode = o_mode
+                m_magOutRings = o_rings
+                m_magOutAzimuth = o_azimuth
+            endif
+
+            ! Line 2: m_scale [mx my mz] (0 inherits MagneticSensor scale, or 1.0 if inactive)
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            ntok = count_tokens(buffer)
+            if (m_magSensorActive) then
+                o_dir = m_magSensorDir
+            else
+                o_dir = mag_dir
+            endif
+            if (ntok == 1) then
+                read(buffer, *, iostat=ios) o_scale
+            elseif (ntok == 4) then
+                read(buffer, *, iostat=ios) o_scale, o_dir(1:3)
+            else
+                error stop 'Invalid MagneticOutput line 2: expected 1 value (m_scale) or 4 values (m_scale mx my mz)'
+            endif
+            if (ios /= 0 .or. o_scale < 0.d0) &
+                error stop 'Invalid MagneticOutput line 2: require m_scale >= 0'
+            if (o_scale == 0.d0) then
+                if (m_magSensorActive) then
+                    m_magOutScale = m_magSensorScale
+                else
+                    m_magOutScale = 1.d0
+                endif
+            else
+                m_magOutScale = o_scale
+            endif
+            col_len = vector_length(o_dir)
+            if (col_len <= 1.d-12) error stop 'MagneticOutput requires a nonzero magnetization direction'
+            m_magOutDir = o_dir / col_len
+
+            ! Line 3 (optional): stride >= 1 (or ENDMagneticOutput terminator)
+            call readNextData(111, buffer)
+            comment = index(buffer, '!')
+            if (comment > 0) buffer(comment:) = ' '
+            tok_lower = adjustl(buffer)
+            do ch_idx = 1, len_trim(tok_lower)
+                ch_code = iachar(tok_lower(ch_idx:ch_idx))
+                if (ch_code >= iachar('A') .and. ch_code <= iachar('Z')) tok_lower(ch_idx:ch_idx) = achar(ch_code + 32)
+            enddo
+            if (trim(tok_lower) == 'endmagneticoutput') then
+                m_magOutStride = 1
+            else
+                if (count_tokens(buffer) /= 1) &
+                    error stop 'Invalid MagneticOutput line 3: expected 1 positive integer (stride)'
+                read(buffer, *, iostat=ios) o_stride
+                if (ios /= 0 .or. o_stride < 1) &
+                    error stop 'Invalid MagneticOutput stride: require stride >= 1'
+                m_magOutStride = o_stride
+            endif
+            m_magOutActive = .true.
+            m_magOutCounter = 0
+        endif
         close(111)
     end subroutine read_solid_files
 
@@ -574,6 +680,7 @@ module SolidBody
                 call evaluate_all_rods_sensor(s, m_magSensorBase(:,s))
             enddo
         endif
+        m_magOutCounter = 0
     end subroutine Initialise_solid_bodies
 
     subroutine Initialise_(this)
@@ -707,8 +814,9 @@ module SolidBody
         implicit none
         character(len=40):: filename
         character(len=4):: IDstr
-        integer:: iFish, iND
+        integer:: iFish, iND, k
         real(8):: mag_m_free(3), mag_m_all(3), mag_m_node(3)
+        real(8), allocatable:: out_weights(:)
         open(111,file=filename,position='append')
         do iFish=1,m_nFish
             write(IDstr,'(I4.4)')iFish
@@ -757,6 +865,29 @@ module SolidBody
                 write(111,'(A,I3.3,A,3ES14.6,A,3ES14.6)') 'Sensor ', iND, ' pos = ', m_magSensorPos(:,iND), &
                     ' | B_base = ', m_magSensorBase(:,iND)
             enddo
+        endif
+        if (m_magOutActive) then
+            write(111,'(A)') '----------------------------- MagneticOutput -------------------------------'
+            if (m_magOutMode == 1) then
+                write(111,'(A)') 'Dipole output mode       = 1 (point: lumped at centerline nodes)'
+            else
+                write(111,'(A,I0,A,I0,A)') 'Dipole output mode       = 2 (compact rings: ', &
+                    m_magOutRings, ' rings x ', m_magOutAzimuth, ' pts/ring)'
+            endif
+            write(111,'(A,ES18.10)') 'Dipole output m_scale    = ', m_magOutScale
+            write(111,'(A,3ES16.8)') 'Dipole output local dir  = ', m_magOutDir
+            write(111,'(A,I0)')      'Dipole output stride     = ', m_magOutStride
+            if (m_magOutMode == 2) then
+                allocate(out_weights(m_magOutRings))
+                call concentric_ring_weights(m_magOutRings, out_weights)
+                do k = 1, m_magOutRings
+                    write(111,'(A,I3,A,ES14.6,A,ES14.6,A,I0,A,ES14.6)') &
+                        '  Ring ', k, ': r/R = ', dble(k) / dble(m_magOutRings), &
+                        ', w_k = ', out_weights(k), ', n_pts = ', m_magOutAzimuth, &
+                        ', w_k/n_pts = ', out_weights(k) / dble(m_magOutAzimuth)
+                enddo
+                deallocate(out_weights)
+            endif
         endif
         write(111,'(A      )')'===================================================================='
         close(111)
@@ -879,6 +1010,54 @@ module SolidBody
             close(idfile)
         enddo
     end subroutine write_magnetic_sensors
+
+    subroutine write_magnetic_dipoles(time, force)
+        implicit none
+        real(8), intent(in) :: time
+        logical, intent(in), optional :: force
+        integer, parameter :: nameLen = 10
+        character(len=nameLen) :: fileName
+        character(len=3) :: idstr
+        integer :: i, iFish, idfile, istat
+        logical :: do_force
+
+        if (.not. m_magOutActive) return
+        do_force = .false.
+        if (present(force)) do_force = force
+        if (.not. do_force) then
+            m_magOutCounter = m_magOutCounter + 1
+            if (mod(m_magOutCounter, m_magOutStride) /= 0) return
+        endif
+
+        call execute_command_line('mkdir -p DatMag', exitstat=istat)
+        if (istat /= 0) error stop 'Failed to create DatMag directory'
+
+        write(fileName, '(I10)') nint(time / m_Tref * 1d5)
+        fileName = adjustr(fileName)
+        do i = 1, nameLen
+            if (fileName(i:i) == ' ') fileName(i:i) = '0'
+        enddo
+
+        open(newunit=idfile, file='./DatMag/MagDipoles_'//trim(fileName)//'.dat', status='replace', action='write')
+        if (m_magOutMode == 1) then
+            write(idfile, '(A,ES14.6,A)') 'TITLE = "MagneticDipoles mode=1 t_star=', time / m_Tref, '"'
+        else
+            write(idfile, '(A,I0,A,I0,A,ES14.6,A)') 'TITLE = "MagneticDipoles mode=2 q=', m_magOutRings, &
+                ' P=', m_magOutAzimuth, ' t_star=', time / m_Tref, '"'
+        endif
+        write(idfile, '(A)') 'VARIABLES = "node_id" "ring_id" "x" "y" "z" "mx_hat" "my_hat" "mz_hat" ' // &
+            '"r_ring" "n_pts" "m_pt" "e2x" "e2y" "e2z" "e3x" "e3y" "e3z"'
+        do iFish = 1, m_nFish
+            if (.not. VBodies(iFish)%rbm%circular_section) cycle
+            write(idstr, '(I3.3)') iFish
+            call VBodies(iFish)%rbm%vfife%write_magnetic_dipoles( &
+                idfile, 'dipoles_cylinder'//idstr, &
+                VBodies(iFish)%rbm%xyzful, VBodies(iFish)%rbm%triad_nn, &
+                m_Lref, m_magOutScale, m_magOutDir, &
+                m_magOutMode, m_magOutRings, m_magOutAzimuth)
+        enddo
+        close(idfile)
+    end subroutine write_magnetic_dipoles
 
     subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
         implicit none

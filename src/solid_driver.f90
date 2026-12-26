@@ -2,7 +2,7 @@
 ! (zero fluid, LBM, or IBM dependencies).
 program solid_driver
     use SolidSolver, only: BeamSolver, BodyModelVFIFE, Set_SolidSolver_Params
-    use VFIFEBeam, only: evaluate_magnetic_loads
+    use VFIFEBeam, only: evaluate_magnetic_loads, vector_length
     implicit none
 
     character(len=40) :: mesh_file = 'cilia.dat'
@@ -24,9 +24,13 @@ program solid_driver
     real(8) :: sensor_pos(3) = [0.d0, 0.d0, -0.25d0]
     real(8) :: sensor_axes(3,3) = reshape([1.d0,0.d0,0.d0, 0.d0,1.d0,0.d0, 0.d0,0.d0,1.d0], [3,3])
     character(len=128) :: sensor_file = ''
+    integer :: dipole_mode = 0, dipole_rings = 8, dipole_azimuth = 256
+    real(8) :: dipole_scale = 0.d0, dipole_mag_dir(3) = 0.d0
+    character(len=128) :: dipole_file = ''
     real(8) :: b_base(3) = 0.d0, b_cur(3) = 0.d0
-    integer :: sens_unit
-    logical :: write_sens
+    integer :: sens_unit, dip_unit
+    logical :: write_sens, write_dip
+    character(len=8) :: step_tag
 
     real(8), parameter :: zeros(3) = 0.d0
     type(BeamSolver) :: beam
@@ -39,7 +43,9 @@ program solid_driver
         tip_force, tip_moment, uniform_force, uniform_moment, &
         magR, mag_dir, B_const, B_cos, B_sin, B_freq, B_phase, &
         sensor_mode, sensor_rings, sensor_azimuth, sensor_Bscale, sensor_mag_dir, &
-        sensor_pos, sensor_axes, sensor_file, history_file, tecplot_file
+        sensor_pos, sensor_axes, sensor_file, &
+        dipole_mode, dipole_rings, dipole_azimuth, dipole_scale, dipole_mag_dir, dipole_file, &
+        history_file, tecplot_file
 
     ! Read optional namelist configuration from CLI argument or default solid.nml.
     call get_command_argument(1, config_file, status=ios)
@@ -96,6 +102,50 @@ program solid_driver
     write_hist = (len_trim(history_file) > 0)
     write_tec = (len_trim(tecplot_file) > 0)
     write_sens = ((sensor_mode == 1 .or. sensor_mode == 2) .and. len_trim(sensor_file) > 0)
+    write_dip = (len_trim(dipole_file) > 0)
+    if (write_dip) then
+        if (dipole_mode == 0) then
+            if (sensor_mode == 1 .or. sensor_mode == 2) then
+                dipole_mode = sensor_mode
+                dipole_rings = sensor_rings
+                dipole_azimuth = sensor_azimuth
+            else
+                error stop 'dipole_mode=0 requires sensor_mode=1 or 2; set dipole_mode explicitly'
+            endif
+        elseif (dipole_mode /= 1 .and. dipole_mode /= 2) then
+            error stop 'dipole_mode must be 0 (inherit), 1 (point), or 2 (section rings)'
+        endif
+        if (dipole_mode == 2 .and. (dipole_rings < 1 .or. dipole_azimuth < 3)) &
+            error stop 'dipole_mode=2 requires dipole_rings >= 1 and dipole_azimuth >= 3'
+        if (dipole_scale <= 0.d0) then
+            if (sensor_mode == 1 .or. sensor_mode == 2) then
+                dipole_scale = sensor_Bscale
+            else
+                dipole_scale = 1.d0
+            endif
+        endif
+        if (vector_length(dipole_mag_dir) <= 1.d-12) then
+            if (sensor_mode == 1 .or. sensor_mode == 2) then
+                dipole_mag_dir = sensor_mag_dir
+            else
+                dipole_mag_dir = mag_dir
+            endif
+        endif
+        if (vector_length(dipole_mag_dir) <= 1.d-12) &
+            error stop 'dipole_mag_dir must be nonzero'
+        open(newunit=dip_unit, file=trim(dipole_file), status='replace', action='write')
+        if (dipole_mode == 1) then
+            write(dip_unit,'(A)') 'TITLE = "MagneticDipoles mode=1"'
+        else
+            write(dip_unit,'(A,I0,A,I0,A)') 'TITLE = "MagneticDipoles mode=2 q=', dipole_rings, &
+                ' P=', dipole_azimuth, '"'
+        endif
+        write(dip_unit,'(A)') 'VARIABLES = "node_id" "ring_id" "x" "y" "z" "mx_hat" "my_hat" "mz_hat" ' // &
+            '"r_ring" "n_pts" "m_pt" "e2x" "e2y" "e2z" "e3x" "e3y" "e3z"'
+        call beam%vfife%write_magnetic_dipoles(dip_unit, 'dipoles_step_00000000', &
+            beam%xyzful, beam%triad_nn, Lref, dipole_scale, dipole_mag_dir, &
+            dipole_mode, dipole_rings, dipole_azimuth)
+    endif
     if (write_sens) then
         call beam%vfife%evaluate_sensor_field(beam%xyzful, beam%triad_nn, sensor_Bscale, sensor_mag_dir, &
             sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_base)
@@ -136,12 +186,19 @@ program solid_driver
                     sensor_mode, sensor_rings, sensor_azimuth, sensor_pos, sensor_axes, b_cur)
                 write(sens_unit,'(I8,1X,7ES22.12)') step, time, b_cur(1:3), b_cur(1:3) - b_base(1:3)
             endif
+            if (write_dip) then
+                write(step_tag, '(I8.8)') step
+                call beam%vfife%write_magnetic_dipoles(dip_unit, 'dipoles_step_'//step_tag, &
+                    beam%xyzful, beam%triad_nn, Lref, dipole_scale, dipole_mag_dir, &
+                    dipole_mode, dipole_rings, dipole_azimuth)
+            endif
         endif
     enddo
 
     if (write_hist) close(hist_unit)
     if (write_tec) close(tec_unit)
     if (write_sens) close(sens_unit)
+    if (write_dip) close(dip_unit)
 
     write(*,'(A,I0,A,ES12.4,A,3ES14.6,A,ES14.6)') 'Done: step=', nsteps, ', time=', dble(nsteps)*dt, &
         ', tip=', beam%xyzful(beam%nND,1:3), ', E_total=', e_tot

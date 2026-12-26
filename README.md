@@ -382,6 +382,20 @@ $PBS_WDIR/$PBS_ENAME
 
   Initial baselines $\mathbf{B_s}(t_0)$ are recorded in `check.dat` at `t=0`, and time histories are written every `timeInfoDelta` to `./DatInfo/MagneticSensor_XXX.dat` with columns `t Bx By Bz dBx dBy dBz` ($\Delta\mathbf{B_s} = \mathbf{B_s}(t) - \mathbf{B_s}(t_0)$). The standalone `solid_driver` supports the same two modes via `sensor_mode`, `sensor_rings`, `sensor_azimuth`, `sensor_Bscale`, `sensor_mag_dir`, `sensor_pos`, `sensor_axes`, and `sensor_file` in `solid.nml`.
 
+- **MagneticOutput** *(optional, compact per-section-ring magnetic dipole spatial snapshots in `./DatMag/`)*
+
+  Add this optional section anywhere in `inFlow.dat` to export the instantaneous dipole discretization of every circular VFIFE rod at `t=0` and every `timeBodyDelta` (with optional `stride`). Mode 1 writes one row per centerline node (`1..nND`), and Mode 2 writes one compact row per `(node, ring)` instead of expanding all `q * P` azimuthal points:
+
+  1. *mode* *[n_rings n_azimuth]* : Strictly **1** integer (`0` inherits `MagneticSensor`, `1` = point, `2` = compact section rings) or **3** integers (`1`/`2`, `n_rings >= 1`, `n_azimuth >= 3`).
+  2. *m_scale* *[mx my mz]* : Strictly **1** real (`m_scale >= 0`; `0` inherits `MagneticSensor`'s `b_scale`, or `1.0` if inactive) or **4** reals (scale plus local magnetization direction).
+  3. *stride* *(optional)* : Strictly **1** positive integer; write once every `stride` `timeBodyDelta` snapshots (defaults to `1` if omitted before `ENDMagneticOutput`).
+
+  Files are written to `./DatMag/MagDipoles_<10-digit-time>.dat` (Tecplot ASCII `POINT` format, one `ZONE` per circular rod) with 17 columns:
+
+  `node_id ring_id x y z mx_hat my_hat mz_hat r_ring n_pts m_pt e2x e2y e2z e3x e3y e3z`
+
+  Here `(x, y, z) = X_i / Lref` is the section center, `(mx_hat, my_hat, mz_hat)` is the unit dipole direction, `r_ring` is the dimensionless ring radius (`0` for Mode 1, `(R/Lref) * k/q` for Mode 2), `n_pts` is the number of points on that ring (`1` for Mode 1, `P` for Mode 2), `m_pt` is the single-point dimensionless dipole magnitude (`(w_k / P) * m_scale * V_i / Lref^3` for Mode 2), and `(e2, e3)` are the orthonormal in-plane cross-section basis vectors allowing lossless 3D reconstruction of every sub-dipole position $\mathbf{x}^* + r_{\mathrm{ring}}(\cos\theta_j\mathbf{e_2} + \sin\theta_j\mathbf{e_3})$. The standalone `solid_driver` supports the same output via `dipole_mode`, `dipole_rings`, `dipole_azimuth`, `dipole_scale`, `dipole_mag_dir`, and `dipole_file` in `solid.nml`.
+
 - **ProbingFluid**
 
   1. *fluidProbingNum*: The number of data detection points in flow field
@@ -401,8 +415,9 @@ $PBS_WDIR/$PBS_ENAME
 2. *DatBodySpan*  : Folder of spanwise-extension body results
 3. *DatFlow*      : Floder of flow field results
 4. *DatInfo*      : Floder of force and power *et. al.* results
-5. *Check.dat*    : Parameters record file for checking
-6. *continue.dat* : Results record file for continue calculating
+5. *DatMag*       : Folder of optional compact magnetic dipole snapshots (`MagneticOutput`)
+6. *Check.dat*    : Parameters record file for checking
+7. *continue.dat* : Results record file for continue calculating
 
 - **Files in DatInfo description**
 

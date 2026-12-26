@@ -79,6 +79,7 @@ PROGRAM main
     call write_flow_blocks(time)
     call write_solid_field(time)
     call Write_solid_v_bodies(time)
+    call write_magnetic_dipoles(time, force=.true.)
     call get_now_time(time_end1)             !end time for the preparation before computing
     write(*,*)'Time for preparation before computing:', (time_end1 - time_begine1)
     write(*,'(A)') '========================================================='
@@ -116,6 +117,7 @@ PROGRAM main
             if(DABS(time/flow%Tref-flow%timeBodyDelta*NINT(time/flow%Tref/flow%timeBodyDelta)) <= 0.5*dt_fluid/flow%Tref)then
                 call write_solid_field(time)
                 call Write_solid_v_bodies(time)
+                call write_magnetic_dipoles(time)
             endif
             if(DABS(time/flow%Tref-flow%timeFlowDelta*NINT(time/flow%Tref/flow%timeFlowDelta)) <= 0.5*dt_fluid/flow%Tref)then
                 call write_flow_blocks(time)

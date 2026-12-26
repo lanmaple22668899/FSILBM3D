@@ -61,6 +61,11 @@ MagneticSensor
 1                                ! number of 3-axis sensors
 0 0 -0.25                        ! sensor pos (x y z) [optional 9 axis-vector components]
 ENDMagneticSensor
+MagneticOutput
+0                                ! mode: 0=inherit MagneticSensor, 1=point, 2=compact rings [q P]
+0                                ! m_scale [mx my mz]: 0 inherits MagneticSensor scale (or 1.0)
+1                                ! optional stride (every N timeBodyDelta snapshots)
+ENDMagneticOutput
 ProbingFluid
 1 1
 1 0 5

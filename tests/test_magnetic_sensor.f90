@@ -1,12 +1,13 @@
 program test_magnetic_sensor
     use ConstParams, only: Pi
-    use VFIFEBeam, only: CircularBeam, concentric_ring_weights, vector_length, cross_product, evaluate_rod_sensor_field
+    use VFIFEBeam, only: CircularBeam, concentric_ring_weights, vector_length, cross_product, &
+                         evaluate_rod_sensor_field, write_rod_magnetic_dipoles
     use FlowCondition, only: flow, read_flow_conditions, write_information_titles
     use FluidDomain, only: LBMblks, read_fuild_blocks, allocate_fuild_memory_blocks, initialise_fuild_blocks, FindCarrierFluidBlock
     use LBMBlockComm, only: bluid_block_tree, blockTreeRoot, tree_collision_streaming_IBM_FEM
     use SolidBody, only: VBodies, m_nGroup, read_solid_files, allocate_solid_memory, calculate_reference_params, &
                          set_solidbody_parameters, initialise_solid_bodies, write_magnetic_sensor_titles, &
-                         write_magnetic_sensors
+                         write_magnetic_sensors, write_magnetic_dipoles
     implicit none
 
     character(len=32) :: mode_arg
@@ -18,6 +19,7 @@ program test_magnetic_sensor
         case ('unit')
             call test_analytical_and_modes()
             call test_covariance_and_reversal()
+            call test_dipole_output_roundtrip()
         case ('fsi_off')
             call run_fsi_case(0, 'snap_off.dat')
         case ('fsi_m1')
@@ -32,6 +34,7 @@ program test_magnetic_sensor
     else
         call test_analytical_and_modes()
         call test_covariance_and_reversal()
+        call test_dipole_output_roundtrip()
     endif
     if (arg_stat /= 0 .or. arg_len == 0) mode_arg = 'unit'
     write(*,'(A)') 'Magnetic sensor test passed: ' // trim(mode_arg)
@@ -176,13 +179,143 @@ contains
         write(*,'(A)') 'Sensor test [covariance] passed: rigid SE(3) covariance and sign reversal verified (modes 1 & 2)'
     end subroutine test_covariance_and_reversal
 
+    subroutine test_dipole_output_roundtrip()
+        integer, parameter :: nel = 160, n = nel + 1, n_rings = 8, n_az = 256
+        real(8), parameter :: length = 10.d0, diam = 1.d0, radius = 0.5d0
+        real(8), parameter :: l_ref = 10.d0, m_scale = 1.35d0
+        real(8), parameter :: two_pi = 2.d0 * acos(-1.d0)
+        real(8), parameter :: inv_four_pi = 1.d0 / (4.d0 * acos(-1.d0))
+        type(CircularBeam) :: beam
+        real(8) :: ref(n,3), pos(n,3), frame(3,3,n), inertia(n,6), eye3(3,3)
+        real(8) :: mag_dir(3), sens(3), sens_nd(3), b_direct(3), b_recon(3)
+        real(8) :: s, phi, c, sn, rot(3,3), rot_y(3,3), ang_y
+        real(8) :: x_nd(3), mhat(3), r_ring, m_pt, e2(3), e3(3)
+        real(8) :: pt(3), rv(3), mp(3), dist2, inv_r, inv_r3, inv_r5, mdotr, theta, u_rad(3)
+        real(8) :: m_total, m_expected, m_node_sum(n), m_mid, vol_rod, diff_b
+        integer :: i, k, j, u, mode, n_rows, expected_rows, node_id, ring_id, n_pts, ios
+        character(len=32) :: out_file
+        character(len=256) :: line
+
+        eye3 = reshape([1.d0,0.d0,0.d0, 0.d0,1.d0,0.d0, 0.d0,0.d0,1.d0], [3,3])
+        mag_dir = [1.d0, 2.d0, -0.5d0]
+        ref = 0.d0
+        do i = 1, n
+            ref(i,3) = length * dble(i - 1) / dble(nel)
+        enddo
+        call beam%initialise(ref, [1.d0,0.d0,0.d0], diam, 8.d0, 8.d0/2.6d0, 1.2d0, frame, inertia)
+
+        ! Bent and twisted 3D beam configuration
+        do i = 1, n
+            s = dble(i - 1) / dble(nel)
+            pos(i,:) = [1.4d0 * s**2, -0.6d0 * s**3, length * s - 0.25d0 * s**2]
+            phi = 0.72d0 * s
+            c = cos(phi); sn = sin(phi)
+            rot = reshape([c,sn,0.d0, -sn,c,0.d0, 0.d0,0.d0,1.d0], [3,3])
+            ang_y = 0.35d0 * s
+            rot_y = reshape([cos(ang_y),0.d0,-sin(ang_y), 0.d0,1.d0,0.d0, sin(ang_y),0.d0,cos(ang_y)], [3,3])
+            frame(:,:,i) = matmul(rot, matmul(rot_y, frame(:,:,i)))
+        enddo
+
+        sens = [0.65d0, -0.45d0, -0.30d0]
+        sens_nd = sens / l_ref
+        vol_rod = (acos(-1.d0) * radius**2) * length
+        m_expected = m_scale * vol_rod / (l_ref**3)
+
+        do mode = 1, 2
+            if (mode == 1) then
+                out_file = 'tmp_dipoles_m1.dat'
+                expected_rows = n
+            else
+                out_file = 'tmp_dipoles_m2.dat'
+                expected_rows = n * n_rings
+            endif
+
+            open(newunit=u, file=out_file, status='replace', action='write')
+            write(u,'(A)') 'TITLE = "RoundtripTest"'
+            write(u,'(A)') 'VARIABLES = "node_id" "ring_id" "x" "y" "z" "mx_hat" "my_hat" "mz_hat" ' // &
+                '"r_ring" "n_pts" "m_pt" "e2x" "e2y" "e2z" "e3x" "e3y" "e3z"'
+            call write_rod_magnetic_dipoles(beam, u, 'roundtrip', pos, frame, l_ref, m_scale, &
+                mag_dir, mode, n_rings, n_az)
+            close(u)
+
+            call evaluate_rod_sensor_field(beam, pos, frame, m_scale, mag_dir, mode, n_rings, n_az, &
+                sens, eye3, b_direct)
+
+            ! Parse back and reconstruct the 3D dipole field strictly from the file
+            open(newunit=u, file=out_file, status='old', action='read')
+            read(u,'(A)') line
+            read(u,'(A)') line
+            read(u,'(A)') line
+            n_rows = 0
+            m_total = 0.d0
+            m_node_sum = 0.d0
+            b_recon = 0.d0
+            do
+                read(u, *, iostat=ios) node_id, ring_id, x_nd(1:3), mhat(1:3), r_ring, n_pts, m_pt, e2(1:3), e3(1:3)
+                if (ios /= 0) exit
+                n_rows = n_rows + 1
+                if (abs(vector_length(mhat) - 1.d0) > 1.d-11) error stop 'Output m_hat is not unit length'
+                if (abs(vector_length(e2) - 1.d0) > 1.d-11 .or. abs(vector_length(e3) - 1.d0) > 1.d-11) &
+                    error stop 'Output e2/e3 basis vector is not unit length'
+                if (abs(dot_product(e2, e3)) > 1.d-11) error stop 'Output e2/e3 basis vectors are not orthogonal'
+                if (mode == 1) then
+                    if (ring_id /= 0 .or. n_pts /= 1 .or. abs(r_ring) > 1.d-15) &
+                        error stop 'Mode 1 ring_id/n_pts/r_ring mismatch'
+                else
+                    if (ring_id < 1 .or. ring_id > n_rings .or. n_pts /= n_az) &
+                        error stop 'Mode 2 ring_id/n_pts mismatch'
+                    if (abs(r_ring - (radius / l_ref) * dble(ring_id) / dble(n_rings)) > 1.d-11) &
+                        error stop 'Mode 2 r_ring mismatch'
+                endif
+                m_total = m_total + dble(n_pts) * m_pt
+                m_node_sum(node_id) = m_node_sum(node_id) + dble(n_pts) * m_pt
+                do j = 1, n_pts
+                    if (mode == 1) then
+                        pt = x_nd
+                    else
+                        theta = two_pi * dble(j - 1) / dble(n_pts)
+                        u_rad = cos(theta) * e2 + sin(theta) * e3
+                        pt = x_nd + r_ring * u_rad
+                    endif
+                    rv = sens_nd - pt
+                    dist2 = dot_product(rv, rv)
+                    inv_r = 1.d0 / sqrt(dist2)
+                    inv_r3 = inv_r * inv_r * inv_r
+                    inv_r5 = inv_r3 * inv_r * inv_r
+                    mp = m_pt * mhat
+                    mdotr = dot_product(mp, rv)
+                    b_recon = b_recon + (3.d0 * mdotr * inv_r5) * rv - inv_r3 * mp
+                enddo
+            enddo
+            close(u)
+            b_recon = inv_four_pi * b_recon
+
+            if (n_rows /= expected_rows) error stop 'Unexpected row count in dipole output file'
+            if (abs(m_total - m_expected) > 1.d-12) then
+                write(*,*) 'mode=', mode, 'm_total=', m_total, 'expected=', m_expected
+                error stop 'Dipole output total moment conservation failed'
+            endif
+            m_mid = m_node_sum(2)
+            if (abs(m_node_sum(1) - 0.5d0 * m_mid) > 1.d-12 .or. abs(m_node_sum(n) - 0.5d0 * m_mid) > 1.d-12) &
+                error stop 'Dipole output root/tip half-node volume allocation mismatch'
+            diff_b = maxval(abs(b_recon - b_direct))
+            if (diff_b > 1.d-11) then
+                write(*,*) 'mode=', mode, 'b_direct=', b_direct, 'b_recon=', b_recon, 'diff=', diff_b
+                error stop 'Lossless dipole field reconstruction exceeded tolerance'
+            endif
+            write(*,'(A,I0,A,I0,A,ES10.3)') 'Dipole output test [roundtrip] mode=', mode, &
+                ' rows=', n_rows, ' max|B_recon - B_direct|=', diff_b
+        enddo
+    end subroutine test_dipole_output_roundtrip
+
     subroutine run_fsi_case(sensor_mode, snap_file)
         integer, intent(in) :: sensor_mode
         character(len=*), intent(in) :: snap_file
         character(len=*), parameter :: mesh = 'tmp_sens_cilia.dat'
         character(len=40) :: inflow
+        character(len=256) :: dip_line
         real(8) :: b_row(7), b_base(7)
-        integer :: u, ios, nrows
+        integer :: u, ios, nrows, dip_rows, expected_dip_rows
 
         call write_chain_mesh(mesh, 20, 10.d0)
         call execute_command_line('mkdir -p DatInfo')
@@ -213,6 +346,29 @@ contains
             if (maxval(abs(b_base(5:7))) /= 0.d0) error stop 'Baseline differential signal must be zero'
             if (vector_length(b_row(5:7)) <= 0.d0) error stop 'Expected nonzero bending differential signal'
             write(*,'(A,I0,A,3ES12.4)') 'Sensor FSI mode ', sensor_mode, ' final dB = ', b_row(5:7)
+
+            open(newunit=u, file='./DatMag/MagDipoles_0000000000.dat', status='old', action='read', iostat=ios)
+            if (ios /= 0) error stop 'Missing DatMag/MagDipoles_0000000000.dat'
+            read(u,'(A)') dip_line
+            read(u,'(A)') dip_line
+            read(u,'(A)') dip_line
+            dip_rows = 0
+            do
+                read(u,'(A)', iostat=ios) dip_line
+                if (ios /= 0) exit
+                if (len_trim(dip_line) > 0) dip_rows = dip_rows + 1
+            enddo
+            close(u)
+            if (sensor_mode == 1) then
+                expected_dip_rows = VBodies(1)%rbm%nND
+            else
+                expected_dip_rows = VBodies(1)%rbm%nND * 8
+            endif
+            if (dip_rows /= expected_dip_rows) then
+                write(*,*) 'mode=', sensor_mode, 'dip_rows=', dip_rows, 'expected=', expected_dip_rows
+                error stop 'Unexpected row count in DatMag/MagDipoles_0000000000.dat'
+            endif
+            write(*,'(A,I0,A,I0)') 'Dipole output FSI mode ', sensor_mode, ' DatMag rows = ', dip_rows
         endif
 
         open(newunit=u, file=snap_file, form='unformatted', status='replace', action='write')
@@ -263,6 +419,7 @@ contains
         call initialise_fuild_blocks(0.d0)
         call write_information_titles(m_nGroup)
         call write_magnetic_sensor_titles(0)
+        call write_magnetic_dipoles(0.d0, force=.true.)
 
         dt = LBMblks(blockTreeRoot)%dh
         t = 0.d0
@@ -272,6 +429,7 @@ contains
             tc = 0.d0; ts = 0.d0; ti = 0.d0; tf = 0.d0
             call tree_collision_streaming_IBM_FEM(blockTreeRoot, tc, ts, ti, tf)
             call write_magnetic_sensors(t)
+            call write_magnetic_dipoles(t)
         enddo
     end subroutine run_short_fsi
 
@@ -366,6 +524,11 @@ contains
             write(u,'(A)') '1'
             write(u,'(A)') '0.35 0.0 -0.25'
             write(u,'(A)') 'ENDMagneticSensor'
+            write(u,'(A)') 'MagneticOutput'
+            write(u,'(A)') '0'
+            write(u,'(A)') '0'
+            write(u,'(A)') '1'
+            write(u,'(A)') 'ENDMagneticOutput'
         endif
         close(u)
     end subroutine write_fsi_inflow
