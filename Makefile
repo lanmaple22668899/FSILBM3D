@@ -1,17 +1,25 @@
-CMP = intel# intel,gcc
+CMP ?= intel# intel,ifort,ifx,gcc,gfortran
 
 BUILD ?=
+MPI ?= 0
+MPIFC ?= mpifort
 
 #######CMP settings###########
 ifeq ($(CMP),intel)
 FC = ifort
 FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays #-real-size 32 -double-size 64
-else ifeq ($(CMP),gcc)
+else ifeq ($(CMP),ifort)
+FC = ifort
+FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays
+else ifeq ($(CMP),ifx)
+FC = ifx
+FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays
+else ifeq ($(filter $(CMP),gcc gfortran),$(CMP))
 FC = gfortran
-FFLAGS = -O3
+FFLAGS = -cpp -O3
 ifeq ($(BUILD),debug)
 FFLAGS = -cpp -g -O0
-FFLAGS += -ffpe-trap=invalid,zero -fbacktrace -Wall -Wextra -pedantic -Warray-bounds -fbacktrace  -fbounds-check
+FFLAGS += -ffpe-trap=invalid,zero -fbacktrace -Wall -Wextra -pedantic -Warray-bounds -fbounds-check
 endif
 FFLAGS += -Wconversion -Wconversion-extra -ffree-form -ffree-line-length-none -fopenmp -fimplicit-none -finit-real=zero -std=f2008 #-fdefault-real-4 -fdefault-double-8
 endif
@@ -19,40 +27,42 @@ CC = cc
 CPP = c++
 
 SRCDIR = ./src
+ifeq ($(MPI),1)
+FC = $(MPIFC)
+FFLAGS += -DFSILBM3D_MPI
+TARGET = FSILBM3D_mpi
+else
+TARGET = FSILBM3D
+endif
+OBJDIR = build-$(CMP)-mpi$(MPI)$(if $(BUILD),-$(BUILD))
 
 ### List of files for the main code
-OBJDECOMP = $(SRCDECOMP:%.f90=%.o)
-SRC = $(SRCDIR)/ConstParams.f90 $(SRCDIR)/FlowCondition.f90 $(SRCDIR)/VFIFEBeam.f90 $(SRCDIR)/SolidSolver.f90 $(SRCDIR)/Solidbody.f90 $(SRCDIR)/FluidDomain.f90 $(SRCDIR)/LBMBlockComm.f90 $(SRCDIR)/Util.f90 $(SRCDIR)/main.f90
-CSRC = $(SRCDIR)/forkthread.c
-CPPSRC = $(SRCDIR)/velocitymap.cpp
-OBJ = $(SRC:%.f90=%.o)
-COREOBJ = $(filter-out $(SRCDIR)/main.o,$(OBJ))
-SOLIDOBJ = $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/solid_driver.o
-COBJ = $(CSRC:%.c=%.o)
-CPPOBJ = $(CPPSRC:%.cpp=%.o)
+OBJ = $(addprefix $(OBJDIR)/,ConstParams.o ParallelDomain.o FlowCondition.o VFIFEBeam.o SolidSolver.o Solidbody.o FluidDomain.o LBMBlockComm.o Util.o main.o forkthread.o)
+COREOBJ = $(filter-out $(OBJDIR)/main.o,$(OBJ))
+SOLIDOBJ = $(addprefix $(OBJDIR)/,VFIFEBeam.o SolidSolver.o solid_driver.o)
 
 #######OPTIONS settings###########
-OPT := -I$(SRCDIR) $(FFLAGS)
+OPT := -I$(OBJDIR) $(FFLAGS)
 LINKOPT := $(FFLAGS)
 
 
 #-----------------------------------------------------------------------
 # Normally no need to change anything below
 
-all: FSILBM3D
+.PHONY: all solid test-vfife test-mpi clean FORCE
+all: $(TARGET)
 
-.PHONY: solid test-vfife
 solid: solid_driver
 
 solid_driver: $(SOLIDOBJ)
 	$(FC) -o $@ $(LINKOPT) $(SOLIDOBJ)
 
-test-vfife: $(COREOBJ) $(COBJ)
+test-vfife: $(COREOBJ)
 	mkdir -p build-tests
-	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
-	$(FC) $(FFLAGS) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(COBJ)
-	$(FC) $(FFLAGS) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ) $(COBJ)
-	$(FC) $(FFLAGS) -o build-tests/test_magnetic_sensor tests/test_magnetic_sensor.f90 $(COREOBJ) $(COBJ)
+	$(FC) $(OPT) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(OBJDIR)/VFIFEBeam.o
+	$(FC) $(OPT) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ)
+	$(FC) $(OPT) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ)
+	$(FC) $(OPT) -o build-tests/test_magnetic_sensor tests/test_magnetic_sensor.f90 $(COREOBJ)
 	./build-tests/test_vfife_beam
 	cd examples/circular_vfife && OMP_NUM_THREADS=2 ../../build-tests/test_cylinder_ibm
 	./build-tests/test_magnetic_fixes array
@@ -71,33 +81,34 @@ test-vfife: $(COREOBJ) $(COBJ)
 		! ../test_magnetic_sensor bad_nan && \
 		! ../test_magnetic_sensor bad_neg
 
-FSILBM3D : $(OBJ) $(COBJ) #$(CPPOBJ)
-	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(COBJ)
-#$(CPPOBJ)  -lstdc++
+test-mpi:
+	$(MAKE) CMP=gfortran MPI=0 all
+	$(MAKE) CMP=gfortran MPI=1 all
+	bash tests/test_mpi_cilia.sh
 
-$(SRCDIR)/FlowCondition.o: $(SRCDIR)/ConstParams.o
-$(SRCDIR)/SolidSolver.o: $(SRCDIR)/VFIFEBeam.o
-$(SRCDIR)/Solidbody.o: $(SRCDIR)/ConstParams.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/FlowCondition.o
-$(SRCDIR)/FluidDomain.o: $(SRCDIR)/Solidbody.o
-$(SRCDIR)/LBMBlockComm.o: $(SRCDIR)/FluidDomain.o
-$(SRCDIR)/Util.o: $(SRCDIR)/LBMBlockComm.o
-$(SRCDIR)/main.o: $(SRCDIR)/Util.o
-$(SRCDIR)/solid_driver.o: $(SRCDIR)/solid_driver.f90 $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/SolidSolver.o
-	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
-	mv $(@F) ${SRCDIR}
+$(TARGET): $(OBJ) FORCE
+	$(FC) -o $@ $(LINKOPT) $(OBJ)
 
-$(OBJ):$(SRCDIR)%.o : $(SRCDIR)%.f90
-	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR):
+	mkdir -p $@
 
-$(COBJ):$(SRCDIR)%.o : $(SRCDIR)%.c
-	$(CC)  -c -O3 $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR)/FlowCondition.o: $(OBJDIR)/ConstParams.o
+$(OBJDIR)/SolidSolver.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/VFIFEBeam.o
+$(OBJDIR)/Solidbody.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/SolidSolver.o $(OBJDIR)/FlowCondition.o $(OBJDIR)/ParallelDomain.o $(OBJDIR)/VFIFEBeam.o
+$(OBJDIR)/FluidDomain.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/Solidbody.o $(OBJDIR)/FlowCondition.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/LBMBlockComm.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/FluidDomain.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/Util.o: $(OBJDIR)/LBMBlockComm.o
+$(OBJDIR)/main.o: $(OBJDIR)/Util.o $(OBJDIR)/LBMBlockComm.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/solid_driver.o: $(SRCDIR)/solid_driver.f90 $(OBJDIR)/VFIFEBeam.o $(OBJDIR)/SolidSolver.o | $(OBJDIR)
+	cd $(OBJDIR) && $(FC) $(FFLAGS) $(INC) -c ../$< -o $(notdir $@)
 
-$(CPPOBJ):$(SRCDIR)%.o : $(SRCDIR)%.cpp
-	$(CPP)  -c -O3 $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR)/%.o: $(SRCDIR)/%.f90 | $(OBJDIR)
+	cd $(OBJDIR) && $(FC) $(FFLAGS) $(INC) -c ../$< -o $(notdir $@)
+
+$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
+	$(CC) -c -O3 $< -o $@
 
 clean:
+	rm -rf $(OBJDIR) build-tests
 	rm -f $(SRCDIR)/*.o $(SRCDIR)/*.mod $(SRCDIR)/*.smod
-	rm -f *.o *.mod *.smod FSILBM3D solid_driver solid_driver.exe
+	rm -f *.o *.mod *.smod FSILBM3D FSILBM3D_mpi solid_driver solid_driver.exe

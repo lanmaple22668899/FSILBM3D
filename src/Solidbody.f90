@@ -3,6 +3,7 @@ module SolidBody
     use ConstParams
     use SolidSolver
     use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights
+    use ParallelDomain, only: is_root, parallel_barrier, parallel_abort, sum_matrix
     implicit none
     private
     ! Immersed boundary method parameters
@@ -545,12 +546,12 @@ module SolidBody
         if(flow%LrefType==0) then
             if(m_nFish.eq.0) then
                 flow%Lref = 1.d0
-                write(*,*) 'LrefType and nFish is 0, Lref is adjusted to 1'
+                if (is_root) write(*,*) 'LrefType and nFish is 0, Lref is adjusted to 1'
             else
                 flow%Lref = flow%Lchod
             endif
         else
-            write(*,*) 'Use input reference length'
+            if (is_root) write(*,*) 'Use input reference length'
         endif
         ! reference velocity
         if(flow%UrefType==0) then
@@ -582,7 +583,7 @@ module SolidBody
             enddo
             flow%Uref = MAXVAL(nUref(1:m_nFish))
         else
-            write(*,*) 'Use input reference velocity'
+            if (is_root) write(*,*) 'Use input reference velocity'
         endif
         ! reference time
         if(flow%TrefType==0) then
@@ -592,7 +593,7 @@ module SolidBody
                 error stop 'TrefType=1 requires positive body or magnetic field frequency'
             flow%Tref = 1.d0 / max(maxval(VBodies(:)%rbm%Freq), maxval(VBodies(:)%rbm%mag_freq))
         else
-            write(*,*) 'Use input reference time'
+            if (is_root) write(*,*) 'Use input reference time'
         endif
         ! reference acceleration, force, energy, power
         flow%Aref = flow%Uref/flow%Tref
@@ -610,7 +611,7 @@ module SolidBody
         real(8),intent(in) :: Lref
         real(8) :: nAsfac(m_nFish),nLchod(m_nFish)
         integer :: iFish,maxN
-        write(*,'(A)') '========================================================='
+        if (is_root) write(*,'(A)') '========================================================='
         do iFish = 1,m_nFish
             if (sum(abs(VBodies(iFish)%rbm%initXYZVel(1:3))) .gt. 1e-5 .or. &
                 sum(abs(VBodies(iFish)%rbm%XYZAmpl(1:3)))    .gt. 1e-5 .or. &
@@ -625,9 +626,9 @@ module SolidBody
                 VBodies(iFish)%radius = 0.5d0*VBodies(iFish)%rbm%tcR*Lref
                 nAsfac(iFish) = 2.d0*VBodies(iFish)%radius*nLchod(iFish)
             endif
-            write(*,*)'read FEMeshFile ',iFish,'end,',' isMoving: ',VBodies(iFish)%v_move
+            if (is_root) write(*,*)'read FEMeshFile ',iFish,'end,',' isMoving: ',VBodies(iFish)%v_move
         enddo
-        write(*,'(A)') '========================================================='
+        if (is_root) write(*,'(A)') '========================================================='
         if (m_nFish .gt. 0) then
             !Use the object with the largest area as the reference object
             maxN  = maxloc(nAsfac, dim=1)
@@ -1084,19 +1085,25 @@ module SolidBody
         close(idfile)
     end subroutine write_magnetic_dipoles
 
-    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force,global_nx,first_x)
         implicit none
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
         integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
+        integer,intent(in),optional:: global_nx,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
-        integer :: i,iFish
+        integer :: i,iFish,gnx,fx
+        gnx = xDim
+        if (present(global_nx)) gnx = global_nx
+        fx = 1
+        if (present(first_x)) fx = first_x
         do i = 1,bodies(0)
             iFish = bodies(i)
             call VBodies(iFish)%UpdatePosVelArea()
         enddo
-        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force, &
+                                         global_nx=gnx,first_x=fx)
     end subroutine
 
     subroutine PlateUpdatePosVelArea_(this)
@@ -1479,27 +1486,64 @@ module SolidBody
         END SUBROUTINE trimedindex
     end subroutine UpdateElmtInterp_
 
-    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+    subroutine interpolate_markers_velocity(this,xDim,yDim,zDim,first_x,uuu,interpolated)
+        implicit none
+        class(VirtualBody), intent(in) :: this
+        integer, intent(in) :: xDim,yDim,zDim,first_x
+        real(8), intent(in) :: uuu(zDim,yDim,xDim,1:3)
+        real(8), intent(out) :: interpolated(3,this%v_nelmts)
+        integer :: ix(-1:2),jy(-1:2),kz(-1:2),iEL,x,y,z
+        real(8) :: rx(-1:2),ry(-1:2),rz(-1:2),vel(3)
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(iEL,x,y,z,rx,ry,rz,ix,jy,kz,vel)
+        do iEL = 1, this%v_nelmts
+            ix = this%v_Ei(1:4,iEL) - first_x + 1
+            jy = this%v_Ei(5:8,iEL)
+            kz = this%v_Ei(9:12,iEL)
+            rx = this%v_Ew(1:4,iEL)
+            ry = this%v_Ew(5:8,iEL)
+            rz = this%v_Ew(9:12,iEL)
+            vel = 0.d0
+            do x = -1, 2
+                if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                do y = -1, 2
+                    do z = -1, 2
+                        vel = vel + uuu(kz(z),jy(y),ix(x),1:3) * (rx(x)*ry(y)*rz(z))
+                    enddo
+                enddo
+            enddo
+            interpolated(:,iEL) = vel
+        enddo
+        !$OMP END PARALLEL DO
+        call sum_matrix(interpolated)
+    end subroutine interpolate_markers_velocity
+
+    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force,global_nx,first_x)
         ! calculate elements interaction force using IB method
         IMPLICIT NONE
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
         integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
+        integer,intent(in),optional:: global_nx,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !================================
-        integer:: iFish, i, marker
+        integer:: iFish, i, marker, gnx, fx
         integer:: iterLBM
         real(8):: dmaxLBM,dsum
         real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip
+        real(8),allocatable:: u_interp(:,:)
+        gnx = xDim
+        if (present(global_nx)) gnx = global_nx
+        fx = 1
+        if (present(first_x)) fx = first_x
         ! update virtual body shape and velocity
         do i = 1, bodies(0)
             iFish = bodies(i)
             if (VBodies(iFish)%v_move == 1 .or. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE .or. VBodies(iFish)%count_Interp == 0) then
                 if (VBodies(iFish)%v_type == BodyTypeCylinder) then
-                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions)
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,gnx,yDim,zDim,boundaryConditions)
                 else
-                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,m_boundaryConditions)
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,gnx,yDim,zDim,m_boundaryConditions)
                 endif
                 VBodies(iFish)%count_Interp = 1
             endif
@@ -1515,7 +1559,7 @@ module SolidBody
                 dsum=0.0d0
                 do i = 1, bodies(0)
                     iFish = bodies(i)
-                    call VBodies(iFish)%PenaltyForce(dt,dh,xDim,yDim,zDim,tol,ntol,uuu)
+                    call VBodies(iFish)%PenaltyForce(dt,dh,xDim,yDim,zDim,fx,tol,ntol,uuu)
                     dmaxLBM = dmaxLBM + tol
                     dsum = dsum + ntol
                 enddo
@@ -1532,18 +1576,21 @@ module SolidBody
         enddo
         do i = 1, bodies(0)
             iFish = bodies(i)
-            call VBodies(iFish)%FluidVolumeForce(dh,xDim,yDim,zDim,force)
+            call VBodies(iFish)%FluidVolumeForce(dh,xDim,yDim,zDim,fx,force)
             if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                allocate(u_interp(3, VBodies(iFish)%v_nelmts))
+                call interpolate_markers_velocity(VBodies(iFish), xDim, yDim, zDim, fx, uuu, u_interp)
                 final_slip = 0.d0
                 max_slip = 0.d0
                 !$OMP PARALLEL DO PRIVATE(slip) REDUCTION(+:final_slip) REDUCTION(MAX:max_slip)
                 do marker = 1, VBodies(iFish)%v_nelmts
-                    slip = sum(abs(marker_slip(VBodies(iFish),marker,uuu)))/m_Uref
+                    slip = sum(abs(VBodies(iFish)%v_Evel(:,marker) - u_interp(:,marker))) / m_Uref
                     final_slip = final_slip + slip
                     max_slip = max(max_slip,slip)
                 enddo
                 !$OMP END PARALLEL DO
-                write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
+                deallocate(u_interp)
+                if (is_root) write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
                     ', block initial / body final mean / body final max slip:',initial_slip, &
                     final_slip/dble(VBodies(iFish)%v_nelmts),max_slip
                 if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) call VBodies(iFish)%PrepareSubstepImpedance(iterLBM)
@@ -1551,12 +1598,12 @@ module SolidBody
         enddo
     END SUBROUTINE
 
-    SUBROUTINE FluidVolumeForce_(this,dh,xDim,yDim,zDim,force)
+    SUBROUTINE FluidVolumeForce_(this,dh,xDim,yDim,zDim,first_x,force)
         USE, INTRINSIC :: IEEE_ARITHMETIC
         IMPLICIT NONE
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !==================================================================================================
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
@@ -1568,7 +1615,7 @@ module SolidBody
         invh3 = (1.d0/dh)**3
         ! compute the velocity of IB nodes at element center
         do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL)
+            ix = this%v_Ei(1:4,iEL) - first_x + 1
             jy = this%v_Ei(5:8,iEL)
             kz = this%v_Ei(9:12,iEL)
             rx = this%v_Ew(1:4,iEL)
@@ -1585,6 +1632,7 @@ module SolidBody
             endif
             forceElemTemp(1:3) = forceElemTemp(1:3) * invh3
             do x=-1,2
+                if (ix(x) < 1 .or. ix(x) > xDim) cycle
                 do y=-1,2
                     do z=-1,2
                         forceTemp(1:3) = -forceElemTemp(1:3)*rx(x)*ry(y)*rz(z)
@@ -1620,11 +1668,11 @@ module SolidBody
         slip = this%v_Evel(:,iEL)-slip
     end function marker_slip
 
-    SUBROUTINE PenaltyForce_(this,dt,dh,xDim,yDim,zDim,tolerance,ntolsum,uuu)
+    SUBROUTINE PenaltyForce_(this,dt,dh,xDim,yDim,zDim,first_x,tolerance,ntolsum,uuu)
         USE, INTRINSIC :: IEEE_ARITHMETIC
         IMPLICIT NONE
         real(8),intent(in):: dt,dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         class(VirtualBody), intent(inout) :: this
         real(8),intent(out)::tolerance, ntolsum
@@ -1632,6 +1680,7 @@ module SolidBody
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
         real(8):: rx(-1:2),ry(-1:2),rz(-1:2),forcetemp(1:3)
         real(8):: velElemIB(3),forceElemTemp(this%v_nelmts,3),invh3
+        real(8):: interpolated(3,this%v_nelmts)
         !======================================================
         integer:: x,y,z,iEL
         !======================================================
@@ -1639,35 +1688,30 @@ module SolidBody
         tolerance = 0.d0
         ntolsum = dble(this%v_nelmts)
         ! compute the velocity of IB nodes at element center
+        call interpolate_markers_velocity(this,xDim,yDim,zDim,first_x,uuu,interpolated)
         !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp) reduction(+:tolerance)
         do  iEL=1,this%v_nelmts
-            velElemIB = marker_slip(this,iEL,uuu)
+            velElemIB = this%v_Evel(1:3,iEL) - interpolated(1:3,iEL)
             forceTemp(1:3) = velElemIB(1:3)*this%v_Ea(iEL)
-            !if ((.not. IEEE_IS_FINITE(forceTemp(1))) .or. (.not. IEEE_IS_FINITE(forceTemp(2))) .or. (.not. IEEE_IS_FINITE(forceTemp(3)))) then
-            !    write(*, *) 'Nan found in forceElemTemp', forceTemp
-            !    write(*, *) 'Nan found at (ix, jy, kz)', ix(0), jy(0), kz(0)
-            !    stop
-            !endif
             tolerance = tolerance + dabs(velElemIB(1)) + dabs(velElemIB(2)) + dabs(velElemIB(3))
             this%v_Eforce(1:3,iEL) = this%v_Eforce(1:3,iEL) + forceTemp
             forceElemTemp(iEL,1:3) = forceTemp * invh3
         enddo
         !$OMP END PARALLEL DO
         if (.not. IEEE_IS_FINITE(tolerance)) then
-            write(*, *) 'Nan found in PenaltyForce'
-            if (this%v_type == BodyTypeCylinder) error stop 'Nonfinite cylinder IBM slip'
-            stop
+            call parallel_abort('NaN found in PenaltyForce')
         endif
 
         ! correct velocity
         do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL)
+            ix = this%v_Ei(1:4,iEL) - first_x + 1
             jy = this%v_Ei(5:8,iEL)
             kz = this%v_Ei(9:12,iEL)
             rx = this%v_Ew(1:4,iEL)
             ry = this%v_Ew(5:8,iEL)
             rz = this%v_Ew(9:12,iEL)
             do x=-1,2
+                if (ix(x) < 1 .or. ix(x) > xDim) cycle
                 do y=-1,2
                     do z=-1,2
                         uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - forceElemTemp(iEL,1:3)*rx(x)*ry(y)*rz(z)
@@ -1809,25 +1853,28 @@ module SolidBody
         this%last_imp_coeff = coeff
     end subroutine PrepareSubstepImpedance_
 
-    subroutine SyncSubstepImpedanceForce(bodies,dt,dh,xDim,yDim,zDim,uuu,force)
+    subroutine SyncSubstepImpedanceForce(bodies,dt,dh,xDim,yDim,zDim,uuu,force,first_x)
         implicit none
         integer,intent(in):: bodies(0:m_nFish),xDim,yDim,zDim
+        integer,intent(in),optional:: first_x
         real(8),intent(in):: dt,dh
         real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
-        integer:: i,iFish
+        integer:: i,iFish,fx
+        fx = 1
+        if (present(first_x)) fx = first_x
         do i = 1, bodies(0)
             iFish = bodies(i)
             if (VBodies(iFish)%v_type == BodyTypeCylinder .and. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
-                call VBodies(iFish)%ApplySubstepImpedanceSync(dt,dh,xDim,yDim,zDim,uuu,force)
+                call VBodies(iFish)%ApplySubstepImpedanceSync(dt,dh,xDim,yDim,zDim,fx,uuu,force)
             endif
         enddo
     end subroutine SyncSubstepImpedanceForce
 
-    subroutine ApplySubstepImpedanceSync_(this,dt,dh,xDim,yDim,zDim,uuu,force)
+    subroutine ApplySubstepImpedanceSync_(this,dt,dh,xDim,yDim,zDim,first_x,uuu,force)
         implicit none
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dt,dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
         real(8) :: vel_mean(this%rbm%nND,6), load_mean(this%rbm%nND,6), dv(this%rbm%nND,6)
         real(8) :: dnr(3,this%rbm%nND), df_marker(3,this%v_nelmts)
@@ -1885,13 +1932,14 @@ module SolidBody
         invh3_f = (1.d0/dh)**3
         do iEL = 1, this%v_nelmts
             if (this%marker_node(iEL) == 1) cycle
-            ix = this%v_Ei(1:4,iEL)
+            ix = this%v_Ei(1:4,iEL) - first_x + 1
             jy = this%v_Ei(5:8,iEL)
             kz = this%v_Ei(9:12,iEL)
             rx = this%v_Ew(1:4,iEL)
             ry = this%v_Ew(5:8,iEL)
             rz = this%v_Ew(9:12,iEL)
             do x = -1, 2
+                if (ix(x) < 1 .or. ix(x) > xDim) cycle
                 do y = -1, 2
                     do z = -1, 2
                         w = rx(x)*ry(y)*rz(z)

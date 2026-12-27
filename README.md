@@ -3,6 +3,7 @@
 ## Table of contents
 
   * [Installation](#installation)
+  * [MPI and OpenMP](#mpi-and-openmp)
   * [Run solver](#run-solver)
   * [Circular VFIFE cantilever](#circular-vfife-cantilever)
   * [Input file description](#input-file-description)
@@ -39,6 +40,52 @@ to
 
 ```
 CMP = gcc# intel,gcc
+```
+
+## MPI and OpenMP
+
+Build the distributed MPI executable using an MPI installation whose Fortran
+wrapper uses the compiler selected by `CMP`:
+
+```sh
+make -j MPI=1 CMP=gfortran
+```
+
+The executable is `FSILBM3D_mpi`. Build artifacts are isolated under
+`build-<CMP>-mpi<MPI>[-<BUILD>]`, so OpenMP (`FSILBM3D`), standalone solid
+(`solid_driver`), and MPI (`FSILBM3D_mpi`) builds do not clobber one another.
+Use `BUILD=debug` for GNU runtime checks (`-ffpe-trap=invalid,zero -fbounds-check`),
+or override `MPIFC` to select a custom wrapper. Run from a case directory:
+
+```sh
+mpirun -np 2 /path/to/FSILBM3D_mpi
+```
+
+- **Domain decomposition.** `npsize` in `Parallel` is the number of OpenMP
+  threads **per MPI rank**. Each fluid block (including nested refinement blocks)
+  is partitioned into contiguous `x` slabs. Every slab must contain at least
+  `npsize` `x` planes; slabs touching a physical `x` boundary also need enough
+  planes for their extrapolation or WALE/Vreman stencil. MRT-Smagorinsky (model
+  16) uses local non-equilibrium populations and does not require a velocity halo.
+- **IBM and magnetic cilia coupling.** Every rank advances the identical
+  deterministic circular VFIFE beam state and external magnetic torque. During
+  IBM coupling, ranks use `global_BndConds` and `global_nx` so stencils remain
+  identical across splits, reduce marker velocity interpolation via
+  `MPI_Allreduce`, and apply velocity corrections, fluid volume force spreading,
+  and `SyncSubstepImpedanceForce` updates strictly on owned `x` planes.
+- **Output and restart.** Rank 0 gathers one field per block at a time to write
+  `DatFlow/` (without `fork()`), writes all solid, `MagneticSensor_XXX.dat`, and
+  `DatMag/MagDipoles_*.dat` files, and prints summary diagnostics. MPI
+  checkpoints store the full global block geometry plus circular-rod state, and
+  MPI restart reads each rank's slab directly by byte offset, supporting
+  restarting across different MPI rank counts (`1 <-> N`).
+
+To run the MPI verification suite (comparing `MPI=0` vs `np=1,2,3`, variable-rank
+checkpoint restart `np=2 -> np=3`, and 2-level nested refinement `np=1` vs
+`np=2`):
+
+```sh
+make test-mpi
 ```
 
 ## Circular VFIFE cantilever
