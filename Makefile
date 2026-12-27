@@ -84,6 +84,7 @@ test-vfife: $(COREOBJ)
 test-mpi:
 	$(MAKE) CMP=gfortran MPI=0 all
 	$(MAKE) CMP=gfortran MPI=1 all
+	mkdir -p build-tests
 	bash tests/test_mpi_cilia.sh
 
 $(TARGET): $(OBJ) FORCE

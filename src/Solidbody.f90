@@ -3,7 +3,7 @@ module SolidBody
     use ConstParams
     use SolidSolver
     use VFIFEBeam, only: cross_product, vector_length, concentric_ring_weights
-    use ParallelDomain, only: is_root, parallel_barrier, parallel_abort, sum_matrix
+    use ParallelDomain, only: is_root, parallel_barrier, parallel_abort, sum_matrix, max_values
     implicit none
     private
     ! Immersed boundary method parameters
@@ -48,6 +48,7 @@ module SolidBody
         ! 0 rod with line markers
         ! 2 circular surface surrounding a centreline
         integer :: ring_points = DefaultRingPoints, cap_bands = DefaultCapBands
+        integer :: ix_min = 1, ix_max = huge(1)
         real(8) :: radius
         integer :: v_move = 0 ! 0 stationary 1 moving
         integer :: count_Interp = 0
@@ -1422,6 +1423,13 @@ module SolidBody
             this%v_Ew(9:12,iEL) = rz
         enddo
         !$OMP END PARALLEL DO
+        if (this%v_nelmts > 0) then
+            this%ix_min = int(minval(this%v_Ei(1:4, 1:this%v_nelmts)))
+            this%ix_max = int(maxval(this%v_Ei(1:4, 1:this%v_nelmts)))
+        else
+            this%ix_min = 1
+            this%ix_max = 0
+        endif
 
         contains
         ! return the array(index) <= x < array(index+1)
@@ -1494,26 +1502,30 @@ module SolidBody
         real(8), intent(out) :: interpolated(3,this%v_nelmts)
         integer :: ix(-1:2),jy(-1:2),kz(-1:2),iEL,x,y,z
         real(8) :: rx(-1:2),ry(-1:2),rz(-1:2),vel(3)
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(iEL,x,y,z,rx,ry,rz,ix,jy,kz,vel)
-        do iEL = 1, this%v_nelmts
-            ix = this%v_Ei(1:4,iEL) - first_x + 1
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            vel = 0.d0
-            do x = -1, 2
-                if (ix(x) < 1 .or. ix(x) > xDim) cycle
-                do y = -1, 2
-                    do z = -1, 2
-                        vel = vel + uuu(kz(z),jy(y),ix(x),1:3) * (rx(x)*ry(y)*rz(z))
+        interpolated = 0.d0
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(iEL,x,y,z,rx,ry,rz,ix,jy,kz,vel)
+            do iEL = 1, this%v_nelmts
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                vel = 0.d0
+                do x = -1, 2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y = -1, 2
+                        do z = -1, 2
+                            vel = vel + uuu(kz(z),jy(y),ix(x),1:3) * (rx(x)*ry(y)*rz(z))
+                        enddo
                     enddo
                 enddo
+                interpolated(:,iEL) = vel
             enddo
-            interpolated(:,iEL) = vel
-        enddo
-        !$OMP END PARALLEL DO
+            !$OMP END PARALLEL DO
+        endif
         call sum_matrix(interpolated)
     end subroutine interpolate_markers_velocity
 
@@ -1530,7 +1542,7 @@ module SolidBody
         integer:: iFish, i, marker, gnx, fx
         integer:: iterLBM
         real(8):: dmaxLBM,dsum
-        real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip
+        real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip,dmax_sync(1)
         real(8),allocatable:: u_interp(:,:)
         gnx = xDim
         if (present(global_nx)) gnx = global_nx
@@ -1564,6 +1576,9 @@ module SolidBody
                     dsum = dsum + ntol
                 enddo
                 dmaxLBM=dmaxLBM/(dsum * m_Uref)
+                dmax_sync(1) = dmaxLBM
+                call max_values(dmax_sync)
+                dmaxLBM = dmax_sync(1)
                 iterLBM=iterLBM+1
                 if (iterLBM == 1) initial_slip = dmaxLBM
             enddo
@@ -1631,6 +1646,7 @@ module SolidBody
                 this%rbm%extful(i2,1:3) = this%rbm%extful(i2,1:3) + 0.5d0 * forceElemTemp
             endif
             forceElemTemp(1:3) = forceElemTemp(1:3) * invh3
+            if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
             do x=-1,2
                 if (ix(x) < 1 .or. ix(x) > xDim) cycle
                 do y=-1,2
@@ -1680,45 +1696,48 @@ module SolidBody
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
         real(8):: rx(-1:2),ry(-1:2),rz(-1:2),forcetemp(1:3)
         real(8):: velElemIB(3),forceElemTemp(this%v_nelmts,3),invh3
-        real(8):: interpolated(3,this%v_nelmts)
+        real(8):: interpolated(3,this%v_nelmts),slip_l1(this%v_nelmts)
         !======================================================
         integer:: x,y,z,iEL
         !======================================================
         invh3 = 0.5d0*dt*(1.d0/dh)**3/m_denIn
-        tolerance = 0.d0
         ntolsum = dble(this%v_nelmts)
         ! compute the velocity of IB nodes at element center
         call interpolate_markers_velocity(this,xDim,yDim,zDim,first_x,uuu,interpolated)
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp) reduction(+:tolerance)
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp)
         do  iEL=1,this%v_nelmts
             velElemIB = this%v_Evel(1:3,iEL) - interpolated(1:3,iEL)
             forceTemp(1:3) = velElemIB(1:3)*this%v_Ea(iEL)
-            tolerance = tolerance + dabs(velElemIB(1)) + dabs(velElemIB(2)) + dabs(velElemIB(3))
+            slip_l1(iEL) = dabs(velElemIB(1)) + dabs(velElemIB(2)) + dabs(velElemIB(3))
             this%v_Eforce(1:3,iEL) = this%v_Eforce(1:3,iEL) + forceTemp
             forceElemTemp(iEL,1:3) = forceTemp * invh3
         enddo
         !$OMP END PARALLEL DO
+        tolerance = sum(slip_l1)
         if (.not. IEEE_IS_FINITE(tolerance)) then
             call parallel_abort('NaN found in PenaltyForce')
         endif
 
         ! correct velocity
-        do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL) - first_x + 1
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            do x=-1,2
-                if (ix(x) < 1 .or. ix(x) > xDim) cycle
-                do y=-1,2
-                    do z=-1,2
-                        uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - forceElemTemp(iEL,1:3)*rx(x)*ry(y)*rz(z)
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            do  iEL=1,this%v_nelmts
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                do x=-1,2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y=-1,2
+                        do z=-1,2
+                            uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - forceElemTemp(iEL,1:3)*rx(x)*ry(y)*rz(z)
+                        enddo
                     enddo
                 enddo
             enddo
-        enddo
+        endif
     END SUBROUTINE PenaltyForce_
 
     subroutine PlateBuild_(this)
@@ -1930,25 +1949,28 @@ module SolidBody
         !$OMP END PARALLEL DO
         invh3_u = 0.5d0 * dt * (1.d0/dh)**3 / m_denIn
         invh3_f = (1.d0/dh)**3
-        do iEL = 1, this%v_nelmts
-            if (this%marker_node(iEL) == 1) cycle
-            ix = this%v_Ei(1:4,iEL) - first_x + 1
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            do x = -1, 2
-                if (ix(x) < 1 .or. ix(x) > xDim) cycle
-                do y = -1, 2
-                    do z = -1, 2
-                        w = rx(x)*ry(y)*rz(z)
-                        uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_u)*w
-                        force(kz(z),jy(y),ix(x),1:3) = force(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_f)*w
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            do iEL = 1, this%v_nelmts
+                if (this%marker_node(iEL) == 1) cycle
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                do x = -1, 2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y = -1, 2
+                        do z = -1, 2
+                            w = rx(x)*ry(y)*rz(z)
+                            uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_u)*w
+                            force(kz(z),jy(y),ix(x),1:3) = force(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_f)*w
+                        enddo
                     enddo
                 enddo
             enddo
-        enddo
+        endif
         this%rbm%substep_imp%active = .false.
         this%rbm%substep_imp%time_accum = 0.d0
     end subroutine ApplySubstepImpedanceSync_

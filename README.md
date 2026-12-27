@@ -75,10 +75,17 @@ mpirun -np 2 /path/to/FSILBM3D_mpi
   and `SyncSubstepImpedanceForce` updates strictly on owned `x` planes.
 - **Output and restart.** Rank 0 gathers one field per block at a time to write
   `DatFlow/` (without `fork()`), writes all solid, `MagneticSensor_XXX.dat`, and
-  `DatMag/MagDipoles_*.dat` files, and prints summary diagnostics. MPI
-  checkpoints store the full global block geometry plus circular-rod state, and
-  MPI restart reads each rank's slab directly by byte offset, supporting
-  restarting across different MPI rank counts (`1 <-> N`).
+  `DatMag/MagDipoles_*.dat` files, and prints summary diagnostics. Checkpoints
+  store the full global block geometry plus circular-rod state, followed by a
+  backward-compatible `FLUID-EXT-V1` trailer containing `tau_all` for every
+  block, running turbulence statistics `uuu_ave` (when `outputtype >= 2`), and
+  `start_ave`. Whenever the checkpoint matches the active block layout, both
+  single-rank (`FSILBM3D` / `np=1`) and multi-rank (`np>1`) runs read their
+  local slabs directly by byte offset, making multi-level LES restarts exact
+  across arbitrary rank counts (`1 <-> N` and `MPI <-> OpenMP`). Older
+  checkpoints without the trailer remain supported by reconstructing LES
+  `tau_all` from `fIn`, `den`, and `uuu`. Single-rank runs still fall back to
+  trilinear interpolation when restarting onto a different grid layout.
 
 To run the MPI verification suite (comparing `MPI=0` vs `np=1,2,3`, variable-rank
 checkpoint restart `np=2 -> np=3`, and 2-level nested refinement `np=1` vs

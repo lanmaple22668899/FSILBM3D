@@ -1,7 +1,7 @@
 module LBMBlockComm
     use ConstParams
     use FluidDomain
-    use ParallelDomain, only: sum_face, parallel_abort
+    use ParallelDomain, only: sum_values, parallel_abort
     implicit none
     !include 'mpif.h'
     type :: CommPair
@@ -344,34 +344,77 @@ module LBMBlockComm
 
     subroutine extract_interpolate_layer(treenode,time)
         integer, intent(in) :: treenode, time
-        integer :: i, face
+        integer :: i, face, ns, axes(3), n(2), chunk, total, pos
+        integer, allocatable :: offsets(:,:), counts(:,:), dims(:,:,:)
+        real(8), allocatable :: packed(:)
         type(CommPair) :: pair
-        real(8), allocatable :: values(:,:,:)
-        do i = 1, blockTree(treenode)%nsons
+        ns = blockTree(treenode)%nsons
+        if (ns == 0) return
+        allocate(offsets(6, ns), counts(6, ns), dims(2, 6, ns))
+        offsets = 0; counts = 0; dims = 0
+        total = 0
+        do i = 1, ns
+            pair = blockTree(treenode)%comm(i)
+            do face = 1, 6
+                if (pair%sds(face) == 0) cycle
+                call face_geometry(pair%f, face, 1, axes, n)
+                chunk = (lbmDim + 2) * n(1) * n(2)
+                offsets(face, i) = total + 1
+                counts(face, i) = chunk
+                dims(:, face, i) = n
+                total = total + chunk
+            enddo
+        enddo
+        if (total == 0) then
+            deallocate(offsets, counts, dims)
+            return
+        endif
+        allocate(packed(total))
+        packed = 0.0d0
+        do i = 1, ns
+            pair = blockTree(treenode)%comm(i)
+            do face = 1, 6
+                if (counts(face, i) == 0) cycle
+                pos = offsets(face, i)
+                call pack_face(LBMblks(treenode), pair%f, face, 1, dims(1,face,i), dims(2,face,i), &
+                               packed(pos:pos+counts(face,i)-1))
+            enddo
+        enddo
+        call sum_values(packed)
+        do i = 1, ns
             pair = blockTree(treenode)%comm(i)
             associate(son => LBMblks(pair%sonId))
                 do face = 1, 6
-                    if (pair%sds(face) == 0) cycle
-                    call capture_face(LBMblks(treenode), pair%f, face, 1, values)
+                    if (counts(face, i) == 0) cycle
+                    pos = offsets(face, i)
                     select case (face)
                     case (1)
-                        call store_face(son%fIn_Fx1t1, son%fIn_Fx1t2, son%tau_Fx1t1, son%tau_Fx1t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fx1t1, son%fIn_Fx1t2, son%tau_Fx1t1, son%tau_Fx1t2)
                     case (2)
-                        call store_face(son%fIn_Fx2t1, son%fIn_Fx2t2, son%tau_Fx2t1, son%tau_Fx2t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fx2t1, son%fIn_Fx2t2, son%tau_Fx2t1, son%tau_Fx2t2)
                     case (3)
-                        call store_face(son%fIn_Fy1t1, son%fIn_Fy1t2, son%tau_Fy1t1, son%tau_Fy1t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fy1t1, son%fIn_Fy1t2, son%tau_Fy1t1, son%tau_Fy1t2)
                     case (4)
-                        call store_face(son%fIn_Fy2t1, son%fIn_Fy2t2, son%tau_Fy2t1, son%tau_Fy2t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fy2t1, son%fIn_Fy2t2, son%tau_Fy2t1, son%tau_Fy2t2)
                     case (5)
-                        call store_face(son%fIn_Fz1t1, son%fIn_Fz1t2, son%tau_Fz1t1, son%tau_Fz1t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fz1t1, son%fIn_Fz1t2, son%tau_Fz1t1, son%tau_Fz1t2)
                     case (6)
-                        call store_face(son%fIn_Fz2t1, son%fIn_Fz2t2, son%tau_Fz2t1, son%tau_Fz2t2)
+                        call store_face(packed(pos:pos+counts(face,i)-1), dims(1,face,i), dims(2,face,i), &
+                                        son%fIn_Fz2t1, son%fIn_Fz2t2, son%tau_Fz2t1, son%tau_Fz2t2)
                     end select
                 enddo
             end associate
         enddo
+        deallocate(packed, offsets, counts, dims)
     contains
-        subroutine store_face(f1, f2, tau1, tau2)
+        subroutine store_face(values, n1, n2, f1, f2, tau1, tau2)
+            integer, intent(in) :: n1, n2
+            real(8), intent(in) :: values(0:lbmDim+1, n1, n2)
             real(8), intent(inout) :: f1(:,:,:), f2(:,:,:), tau1(:,:), tau2(:,:)
             if (time == 1) then
                 f1 = values(0:lbmDim,:,:)
@@ -393,17 +436,16 @@ module LBMBlockComm
         n = max(0, (bounds(2*axes(1:2)) - bounds(2*axes(1:2)-1) + step) / step)
     end subroutine
 
-    subroutine capture_face(block, bounds, face, step, values)
+    subroutine pack_face(block, bounds, face, step, n1, n2, values)
         type(LBMBlock), intent(in) :: block
-        integer, intent(in) :: bounds(6), face, step
-        real(8), allocatable, intent(out) :: values(:,:,:)
+        integer, intent(in) :: bounds(6), face, step, n1, n2
+        real(8), intent(out) :: values(0:lbmDim+1, n1, n2)
         integer :: a, b, xyz(3), axes(3), n(2), x, y, z
         call face_geometry(bounds, face, step, axes, n)
-        allocate(values(0:lbmDim+1, n(1), n(2)))
         values = 0.0d0
         !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(a,b,xyz,x,y,z)
-        do b = 1, n(2)
-            do a = 1, n(1)
+        do b = 1, n2
+            do a = 1, n1
                 xyz(axes(1:2)) = bounds(2*axes(1:2)-1) + ([a,b] - 1) * step
                 xyz(axes(3)) = bounds(face)
                 if (.not. block%owns_x(xyz(1))) cycle
@@ -415,7 +457,6 @@ module LBMBlockComm
             enddo
         enddo
         !$OMP END PARALLEL DO
-        call sum_face(values)
     end subroutine
 
     ! verify the parameters of fluid blocks
@@ -459,34 +500,66 @@ module LBMBlockComm
 
     subroutine deliver_son_to_father(pair)
         type(CommPair), intent(in) :: pair
-        integer :: face, a, b, xyz(3), axes(3), n(2), x, y, z
-        real(8) :: populations(0:lbmDim), coeff, force(3), dh
-        real(8), allocatable :: values(:,:,:)
+        integer :: face, axes(3), n(2), offsets(6), counts(6), dims(2,6), chunk, total, pos
+        real(8) :: force(3), dh
+        real(8), allocatable :: packed(:)
         associate(son => LBMblks(pair%sonId), father => LBMblks(pair%fatherId))
             force = son%volumeForce
             dh = son%dh
+            offsets = 0; counts = 0; dims = 0
+            total = 0
             do face = 1, 6
                 if (pair%sds(face) == 0) cycle
-                call capture_face(son, pair%si, face, m_gridDelta, values)
-                call face_geometry(pair%fi, face, 1, axes, n)
-                !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(a,b,xyz,x,y,z,populations,coeff)
-                do b = 1, size(values, 3)
-                    do a = 1, size(values, 2)
-                        xyz(axes(1:2)) = pair%fi(2*axes(1:2)-1) + [a,b] - 1
-                        xyz(axes(3)) = pair%fi(face)
-                        if (.not. father%owns_x(xyz(1))) cycle
-                        x = xyz(1) - father%first_x + 1
-                        y = xyz(2)
-                        z = xyz(3)
-                        coeff = (father%tau_all(z,y,x) / values(lbmDim+1,a,b)) * dble(m_gridDelta)
-                        populations = values(0:lbmDim, a, b)
-                        call fIn_GridTransform(populations, coeff, force, dh)
-                        father%fIn(z, y, x, 0:lbmDim) = populations
-                    enddo
-                enddo
-                !$OMP END PARALLEL DO
+                call face_geometry(pair%si, face, m_gridDelta, axes, n)
+                chunk = (lbmDim + 2) * n(1) * n(2)
+                offsets(face) = total + 1
+                counts(face) = chunk
+                dims(:, face) = n
+                total = total + chunk
             enddo
+            if (total == 0) return
+            allocate(packed(total))
+            packed = 0.0d0
+            do face = 1, 6
+                if (counts(face) == 0) cycle
+                pos = offsets(face)
+                call pack_face(son, pair%si, face, m_gridDelta, dims(1,face), dims(2,face), &
+                               packed(pos:pos+counts(face)-1))
+            enddo
+            call sum_values(packed)
+            do face = 1, 6
+                if (counts(face) == 0) cycle
+                pos = offsets(face)
+                call unpack_to_father(father, pair%fi, face, dims(1,face), dims(2,face), &
+                                      packed(pos:pos+counts(face)-1), force, dh)
+            enddo
+            deallocate(packed)
         end associate
+    contains
+        subroutine unpack_to_father(father_blk, fi_bounds, face_id, n1, n2, values, vf, dh_s)
+            type(LBMBlock), intent(inout) :: father_blk
+            integer, intent(in) :: fi_bounds(6), face_id, n1, n2
+            real(8), intent(in) :: values(0:lbmDim+1, n1, n2), vf(3), dh_s
+            integer :: a, b, xyz(3), f_axes(3), f_n(2), x, y, z
+            real(8) :: populations(0:lbmDim), coeff
+            call face_geometry(fi_bounds, face_id, 1, f_axes, f_n)
+            !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(a,b,xyz,x,y,z,populations,coeff)
+            do b = 1, n2
+                do a = 1, n1
+                    xyz(f_axes(1:2)) = fi_bounds(2*f_axes(1:2)-1) + [a,b] - 1
+                    xyz(f_axes(3)) = fi_bounds(face_id)
+                    if (.not. father_blk%owns_x(xyz(1))) cycle
+                    x = xyz(1) - father_blk%first_x + 1
+                    y = xyz(2)
+                    z = xyz(3)
+                    coeff = (father_blk%tau_all(z,y,x) / values(lbmDim+1,a,b)) * dble(m_gridDelta)
+                    populations = values(0:lbmDim, a, b)
+                    call fIn_GridTransform(populations, coeff, vf, dh_s)
+                    father_blk%fIn(z, y, x, 0:lbmDim) = populations
+                enddo
+            enddo
+            !$OMP END PARALLEL DO
+        end subroutine
     end subroutine
 
     SUBROUTINE interpolation_father_to_son(pair,n_timeStep)

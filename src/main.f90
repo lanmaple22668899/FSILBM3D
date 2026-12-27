@@ -15,7 +15,8 @@ PROGRAM main
     USE ParallelDomain, only: start_parallel, finish_parallel, is_root
     implicit none
     character(LEN=40):: parameterFile='inFlow.dat',checkFile='check.dat'
-    integer:: step=0,start_ave
+    integer:: step=0,start_ave,saved_start_ave=0
+    logical:: continued_any=.false.,continued_exact=.false.,restored_tau=.false.,restored_ave=.false.
     real(8):: dt_fluid
     real(8):: time=0.0d0,start_time=0.0d0,g(3)=[0,0,0]
     real(8):: time_collision,time_streaming,time_IBM,time_FEM,time_begine1,time_begine2,time_end1,time_end2
@@ -55,7 +56,28 @@ PROGRAM main
     endif
     !==================================================================================================
     ! Determine whether to continue calculating and write output informantion titles
-    call check_is_continue(step,start_time,flow%isConCmpt) ! read dimensionless time in continue file as the computing start time
+    call check_is_continue(step,start_time,flow%isConCmpt, &
+                           continued_any=continued_any,continued_exact=continued_exact, &
+                           restored_tau=restored_tau,restored_ave=restored_ave, &
+                           saved_start_ave=saved_start_ave) ! read dimensionless time in continue file as the computing start time
+    dt_fluid = LBMblks(blockTreeRoot)%dh     !time step of the fluid
+    if (flow%isConCmpt == 1 .and. continued_any) then
+        time = start_time * flow%Tref        !calculate the computing start time
+    else
+        start_time = 0.0d0
+        step = 0
+        time = 0.0d0
+    endif
+    LBMblks(:)%blktime = time
+    if (flow%timeWriteBegin >= start_time) then
+        start_ave = step + nint((flow%timeWriteBegin - start_time) * flow%Tref / dt_fluid)  !the first step for fluid averaging
+    elseif (flow%isConCmpt == 1 .and. restored_ave) then
+        start_ave = saved_start_ave
+    elseif (flow%isConCmpt == 1 .and. continued_any) then
+        start_ave = step + 1
+    else
+        start_ave = step
+    endif
     if (is_root) then
         call write_information_titles(m_nGroup)
         call write_magnetic_sensor_titles(flow%isConCmpt)
@@ -63,22 +85,14 @@ PROGRAM main
     !==================================================================================================
     ! Update the volume forces and calculate the macro quantities
     call update_volume_force_blocks()
-    call tree_set_boundary_conditions_block(blockTreeRoot)
+    if (.not. continued_exact) then
+        call tree_set_boundary_conditions_block(blockTreeRoot)
+    endif
     call calculate_macro_quantities_blocks()
+    if (continued_any .and. (.not. restored_tau)) then
+        call reconstruct_les_tau_blocks()
+    endif
     !==================================================================================================
-    ! Determine the time and step of continue computing
-    dt_fluid = LBMblks(blockTreeRoot)%dh     !time step of the fluid 
-    if(flow%isConCmpt .eq. 1) then
-        time = start_time * flow%Tref        !calculate the computing start time
-    else
-        start_time = 0.0d0
-        step = 0
-    endif
-    if(flow%timeWriteBegin .ge. start_time) then
-        start_ave = step + nint((flow%timeWriteBegin - start_time) * flow%Tref / dt_fluid)  !the first step for fluid averaging
-    else
-        start_ave = step
-    endif
     if (is_root) then
         write(*,*)'the start step for fluid averaging(if used):', start_ave
         write(*,'(A)') '========================================================='
@@ -127,7 +141,7 @@ PROGRAM main
         call get_now_time(time_begine2)
         ! write data for continue computing
         if(DABS(time/flow%Tref-flow%timeContiDelta*dble(NINT(time/flow%Tref/flow%timeContiDelta))) <= 0.5d0*dt_fluid/flow%Tref)then
-            call write_continue_blocks(step,time / flow%Tref)   ! output dimensionless time
+            call write_continue_blocks(step,time / flow%Tref,start_ave)   ! output dimensionless time
         endif
         ! write fluid and soild data
         if((time/flow%Tref - flow%timeWriteBegin) >= -0.5d0*dt_fluid/flow%Tref .and. (time/flow%Tref - flow%timeWriteEnd) <= 0.5d0*dt_fluid/flow%Tref) then

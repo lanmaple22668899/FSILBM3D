@@ -8,7 +8,7 @@ module ParallelDomain
     private
     public :: rank_id, rank_count, is_root, start_parallel, finish_parallel, parallel_abort, parallel_barrier
     public :: mpi_enabled
-    public :: slab_bounds, exchange_plane, sum_values, sum_matrix, sum_face, max_values, gather_field, gather_checkpoint
+    public :: slab_bounds, exchange_plane, exchange_planes, sum_values, sum_matrix, sum_face, max_values, gather_field, gather_checkpoint
     integer, protected :: rank_id = 0, rank_count = 1
     logical, protected :: is_root = .true.
 #ifdef FSILBM3D_MPI
@@ -88,6 +88,22 @@ contains
     subroutine exchange_plane(send, receive, direction)
         real(8), intent(in) :: send(:,:)
         real(8), intent(out) :: receive(:,:)
+        integer, intent(in) :: direction
+#ifdef FSILBM3D_MPI
+        integer :: target, source, ierr
+        target = modulo(rank_id + direction, rank_count)
+        source = modulo(rank_id - direction, rank_count)
+        call MPI_Sendrecv(send, size(send), MPI_DOUBLE_PRECISION, target, 0, &
+                          receive, size(receive), MPI_DOUBLE_PRECISION, source, 0, &
+                          MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr)
+#else
+        receive = send
+#endif
+    end subroutine
+
+    subroutine exchange_planes(send, receive, direction)
+        real(8), intent(in) :: send(:,:,:)
+        real(8), intent(out) :: receive(:,:,:)
         integer, intent(in) :: direction
 #ifdef FSILBM3D_MPI
         integer :: target, source, ierr
