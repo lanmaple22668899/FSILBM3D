@@ -1,17 +1,23 @@
 module FluidDomain
     use ConstParams
     use FlowCondition
+    use ParallelDomain
     implicit none
     private
     public:: LBMblks,LBMblksIndex,m_nblocks
     public:: read_fuild_blocks,allocate_fuild_memory_blocks,calculate_macro_quantities_blocks,calculate_turbulent_statistic_blocks,calculate_macro_quantities_iblock,initialise_fuild_blocks, &
              check_is_continue,add_volume_force_blocks,update_volume_force_blocks,write_flow_blocks,set_boundary_conditions_block,collision_block, &
              write_continue_blocks,streaming_block,computeFieldStat_blocks,clear_volume_force, &
-             CompareBlocks,FindCarrierFluidBlock,halfwayBCset_block
+             CompareBlocks,FindCarrierFluidBlock,halfwayBCset_block,write_fluid_flux, &
+             distribute_fluid_blocks,write_fluid_probes,reconstruct_les_tau_blocks,LBMBlock
+    character(len=16), parameter :: FluidExtSignature = 'FLUID-EXT-V1    '
     integer:: m_nblocks, m_npsize
     type :: LBMBlock
         integer :: ID,iCollidModel,offsetOutput,outputtype
         integer :: xDim,yDim,zDim
+        integer :: global_nx, first_x = 1
+        real(8) :: global_xmin
+        integer :: global_BndConds(1:6)
         real(8) :: dh,xmin,ymin,zmin,xmax,ymax,zmax
         integer :: BndConds(1:6),periodic_bc(3)
         real(8) :: params(1:10),tau,Omega,Omega2 ! single time, two time relaxation
@@ -19,6 +25,7 @@ module FluidDomain
         real(8) :: M_MRT(0:lbmDim,0:lbmDim),M_MRTI(0:lbmDim,0:lbmDim),S_MRT(0:lbmDim)
         integer, allocatable :: OMPpartition(:),OMPparindex(:),OMPeid(:)
         real(8), allocatable :: OMPedge(:,:,:)
+        real(8), allocatable :: send_planes(:,:,:), receive_planes(:,:,:), velocity_halo(:,:,:,:)
         real(8), allocatable :: fIn(:,:,:,:),uuu(:,:,:,:),force(:,:,:,:),den(:,:,:),uuu_ave(:,:,:,:)
         real(4), allocatable :: OUTtmp(:,:,:,:)
         real(8), allocatable :: fIn_hwx1(:,:,:),fIn_hwx2(:,:,:),fIn_hwy1(:,:,:),fIn_hwy2(:,:,:),fIn_hwz1(:,:,:),fIn_hwz2(:,:,:)
@@ -46,9 +53,11 @@ module FluidDomain
         procedure :: add_volume_force => add_volume_force_
         procedure :: write_flow => write_flow_
         procedure :: write_continue => write_continue_
+        procedure :: write_continue_ext => write_continue_ext_
         procedure :: ComputeFieldStat => ComputeFieldStat_
         procedure :: ResetVolumeForce => ResetVolumeForce_
         procedure :: halfwayBCset => halfwayBCset_
+        procedure :: owns_x
     end type LBMBlock
     type(LBMBlock), allocatable :: LBMblks(:)
     integer,allocatable:: LBMblksIndex(:)
@@ -99,9 +108,52 @@ module FluidDomain
             if (LBMblks(iblock)%periodic_bc(3) .eq. 1) then
                 LBMblks(iblock)%zmax = LBMblks(iblock)%zmax + LBMblks(iblock)%dh
             endif
+            LBMblks(iblock)%global_nx = LBMblks(iblock)%xDim
+            LBMblks(iblock)%global_xmin = LBMblks(iblock)%xmin
+            LBMblks(iblock)%global_BndConds = LBMblks(iblock)%BndConds
         enddo
         close(111)
     END SUBROUTINE
+
+    logical function owns_x(this, x)
+        class(LBMBlock), intent(in) :: this
+        integer, intent(in) :: x
+        owns_x = x >= this%first_x .and. x < this%first_x + this%xDim
+    end function
+
+    subroutine distribute_fluid_blocks()
+        integer :: iblock, first, last, width, required
+        if (flow%npsize < 1) call parallel_abort('OpenMP thread count must be positive')
+        if (rank_count == 1) return
+        do iblock = 1, m_nblocks
+            associate(b => LBMblks(iblock))
+                call slab_bounds(b%global_nx, rank_id, first, last)
+                width = last - first + 1
+                required = flow%npsize
+                if (first == 1) required = max(required, boundary_width(b%BndConds(1), b%iCollidModel))
+                if (last == b%global_nx) required = max(required, boundary_width(b%BndConds(2), b%iCollidModel))
+                if (width < required) then
+                    call parallel_abort('Too few x planes per MPI rank for the OpenMP threads or boundary stencil')
+                endif
+                b%first_x = first
+                b%xDim = width
+                b%xmin = b%global_xmin + dble(first - 1) * b%dh
+                if (first /= 1) b%BndConds(1) = BCfluid
+                if (last /= b%global_nx) then
+                    b%BndConds(2) = BCfluid
+                    b%xmax = b%global_xmin + dble(last - 1) * b%dh
+                endif
+                if (is_root) write(*,'(A,I0,A,I0,A,I0)') 'MPI block ', b%ID, ': ', b%global_nx, ' x planes across ranks ', rank_count
+            end associate
+        enddo
+    contains
+        integer function boundary_width(condition, collision_model)
+            integer, intent(in) :: condition, collision_model
+            boundary_width = 1
+            if (condition == BCnEq_DirecletU .or. condition == BCorder1_Extrapolate) boundary_width = 2
+            if (condition == BCorder2_Extrapolate .or. collision_model == 14 .or. collision_model == 15) boundary_width = 3
+        end function
+    end subroutine
 
     subroutine check_periodic_boundary_(this)
         implicit none
@@ -121,118 +173,314 @@ module FluidDomain
     end subroutine
 
     ! Check whether the calculation is continued
-    SUBROUTINE check_is_continue(step,time,isContinue)
+    SUBROUTINE check_is_continue(step,time,isContinue,continued_any,continued_exact,restored_tau,restored_ave,saved_start_ave)
         use SolidBody, only: Read_solid_cont
         implicit none
         integer,intent(out):: step
         real(8),intent(out):: time
+        integer,intent(in):: isContinue
+        logical,intent(out),optional:: continued_any,continued_exact,restored_tau,restored_ave
+        integer,intent(out),optional:: saved_start_ave
         integer:: i,j,j2,x,y,z,iblock,indexs(1:6)
-        integer:: isContinue,nblocks,index_tmp,idfile=13
-        real(8):: xCoord,yCoord,zCoord,coeffs(1:3)
+        integer:: nblocks,index_tmp,idfile=13,status,dims(3),storage
+        integer(8):: filePos,fileSize,plane,field_size,next_block
+        real(8):: xCoord,yCoord,zCoord,coeffs(1:3),geometry(4)
         type(LBMBlock), allocatable :: LBMblks_tmp(:)
         integer, allocatable :: sortdh(:)
         real(8), allocatable :: coor_max(:,:)
-        logical:: alive
+        logical:: alive,layout_matches
+        logical:: l_any,l_exact,l_tau,l_ave
+        integer:: l_start_ave
+        step = 0
+        time = 0.0d0
+        l_any = .false.
+        l_exact = .false.
+        l_tau = .false.
+        l_ave = .false.
+        l_start_ave = 0
         inquire(file='./DatContinue/continue', exist=alive)
         if (isContinue .ge. 1 .and. alive) then
-            write(*,'(A)') '========================================================='
-            write(*,'(A)') '=================== Continue computing =================='
-            write(*,'(A)') '========================================================='
-            ! read continue file
-            open(unit=idfile,file='./DatContinue/continue',form='unformatted',status='old',access='stream')
-            read(idfile) nblocks,step,time
-            allocate(LBMblks_tmp(nblocks),sortdh(nblocks),coor_max(1:3,nblocks))
-            do iblock = 1,nblocks
-                call LBMblks_tmp(iblock)%read_continue(idfile)
-            enddo
-            call Read_solid_cont(idfile)
-            close(idfile)
-            ! sort the blocks according to dh
-            do iblock = 1,nblocks
-                sortdh(iblock) = iblock
-            enddo
-            do i = 1, nblocks-1
-            do j = i+1, nblocks
-                if (LBMblks_tmp(i)%dh > LBMblks_tmp(j)%dh) then
-                    index_tmp = sortdh(i)
-                    sortdh(i) = sortdh(j)
-                    sortdh(j) = index_tmp
-                end if
-            end do
-            end do
-            ! calculate the max coordinates of each blocks
-            do iblock = 1,nblocks
-                coor_max(1,iblock) = LBMblks_tmp(iblock)%xmin + (LBMblks_tmp(iblock)%xDim - 1) * LBMblks_tmp(iblock)%dh
-                coor_max(2,iblock) = LBMblks_tmp(iblock)%ymin + (LBMblks_tmp(iblock)%yDim - 1) * LBMblks_tmp(iblock)%dh
-                coor_max(3,iblock) = LBMblks_tmp(iblock)%zmin + (LBMblks_tmp(iblock)%zDim - 1) * LBMblks_tmp(iblock)%dh
-            enddo
-            ! interpolate from the continue file
-            do i = 1,m_nblocks
-                !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,j,j2,xCoord,yCoord,zCoord,indexs,coeffs)
-                do x=1,LBMblks(i)%xDim
-                    xCoord = LBMblks(i)%xmin + (x - 1) * LBMblks(i)%dh
-                do y=1,LBMblks(i)%yDim
-                    yCoord = LBMblks(i)%ymin + (y - 1) * LBMblks(i)%dh
-                do z=1,LBMblks(i)%zDim
-                    zCoord = LBMblks(i)%zmin + (z - 1) * LBMblks(i)%dh
-                    ! judge in which fluid block
-                    do j = 1,nblocks
-                        j2 = sortdh(j)
-                        if(zCoord .ge. LBMblks_tmp(j2)%zmin .and. zCoord .le. coor_max(3,j2) .and. &
-                           yCoord .ge. LBMblks_tmp(j2)%ymin .and. yCoord .le. coor_max(2,j2) .and. &
-                           xCoord .ge. LBMblks_tmp(j2)%xmin .and. xCoord .le. coor_max(1,j2)) then
-                            ! calculate the interpolation coefficients of the 8 around points
-                            coeffs(1) = (xCoord - LBMblks_tmp(j2)%xmin) / LBMblks_tmp(j2)%dh
-                            coeffs(2) = (yCoord - LBMblks_tmp(j2)%ymin) / LBMblks_tmp(j2)%dh
-                            coeffs(3) = (zCoord - LBMblks_tmp(j2)%zmin) / LBMblks_tmp(j2)%dh
-                            indexs(1) = floor(coeffs(1))
-                            indexs(3) = floor(coeffs(2))
-                            indexs(5) = floor(coeffs(3))
-                            if(indexs(1).eq.(LBMblks_tmp(j2)%xDim-1)) indexs(1) = indexs(1) - 1  ! x
-                            if(indexs(3).eq.(LBMblks_tmp(j2)%yDim-1)) indexs(3) = indexs(3) - 1  ! y
-                            if(indexs(5).eq.(LBMblks_tmp(j2)%zDim-1)) indexs(5) = indexs(5) - 1  ! z
-                            coeffs(1) = coeffs(1) - dble(indexs(1))
-                            coeffs(2) = coeffs(2) - dble(indexs(3))
-                            coeffs(3) = coeffs(3) - dble(indexs(5))
-                            ! calculate the indexs of the 8 around points
-                            indexs(1) = indexs(1) + 1  ! x-1
-                            indexs(2) = indexs(1) + 1  ! x
-                            indexs(3) = indexs(3) + 1  ! y-1
-                            indexs(4) = indexs(3) + 1  ! y
-                            indexs(5) = indexs(5) + 1  ! z-1
-                            indexs(6) = indexs(5) + 1  ! z
-                            ! interpolate the fIn from the 8 around points
-                            LBMblks(i)%fIn(z,y,x,:) = LBMblks_tmp(j2)%fIn(indexs(5),indexs(3),indexs(1),:) * (1 - coeffs(3)) * (1 - coeffs(2)) * (1 - coeffs(1)) + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(5),indexs(3),indexs(2),:) * (1 - coeffs(3)) * (1 - coeffs(2)) *      coeffs(1)  + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(5),indexs(4),indexs(1),:) * (1 - coeffs(3)) *      coeffs(2)  * (1 - coeffs(1)) + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(5),indexs(4),indexs(2),:) * (1 - coeffs(3)) *      coeffs(2)  *      coeffs(1)  + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(6),indexs(3),indexs(1),:) *      coeffs(3)  * (1 - coeffs(2)) * (1 - coeffs(1)) + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(6),indexs(3),indexs(2),:) *      coeffs(3)  * (1 - coeffs(2)) *      coeffs(1)  + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(6),indexs(4),indexs(1),:) *      coeffs(3)  *      coeffs(2)  * (1 - coeffs(1)) + &
-                                                      LBMblks_tmp(j2)%fIn(indexs(6),indexs(4),indexs(2),:) *      coeffs(3)  *      coeffs(2)  *      coeffs(1)
-
+            ! First inspect block headers to decide exact direct read vs interpolation fallback
+            open(unit=idfile,file='./DatContinue/continue',form='unformatted',status='old',access='stream',action='read',iostat=status)
+            if (status /= 0) call parallel_abort('Cannot open DatContinue/continue')
+            read(idfile,iostat=status) nblocks,step,time
+            if (status /= 0) call parallel_abort('Cannot read checkpoint header')
+            inquire(unit=idfile,size=fileSize)
+            inquire(unit=idfile,pos=next_block)
+            inquire(iolength=storage) 0.0d0
+            layout_matches = (nblocks == m_nblocks)
+            if (layout_matches) then
+                do iblock = 1, m_nblocks
+                    associate(b => LBMblks(iblock))
+                        read(idfile,pos=next_block,iostat=status) geometry,dims
+                        if (status /= 0) call parallel_abort('Cannot read checkpoint block header')
+                        if (any(dims /= [b%global_nx, b%yDim, b%zDim]) .or. &
+                            any(abs(geometry - [b%global_xmin, b%ymin, b%zmin, b%dh]) > MachineTolerace)) then
+                            layout_matches = .false.
                             exit
                         endif
-                    enddo
+                        inquire(unit=idfile,pos=filePos)
+                        plane = int(storage,8) * int(b%yDim,8) * int(b%zDim,8)
+                        field_size = plane * int(b%global_nx,8)
+                        if (filePos - 1 + field_size * (lbmDim + 1) > fileSize) then
+                            call parallel_abort('Incomplete fluid checkpoint')
+                        endif
+                        next_block = filePos + field_size * (lbmDim + 1)
+                    end associate
                 enddo
-                enddo
-                enddo
-                !$OMP END PARALLEL DO
-            enddo
-            do iblock = 1,nblocks
-                deallocate(LBMblks_tmp(iblock)%fIn)
-            enddo
-            deallocate(LBMblks_tmp,sortdh,coor_max)
-        else
-            if(isContinue .ge. 1) then
-                write(*,'(A)') '========================================================='
-                write(*,*) 'Warning: the continue file is not found in DatContinue!'
             endif
-            write(*,'(A)') '========================================================='
-            write(*,'(A)') '====================== New computing ===================='
-            write(*,'(A)') '========================================================='
+            close(idfile)
+
+            if (layout_matches) then
+                if (is_root) then
+                    write(*,'(A)') '========================================================='
+                    write(*,'(A)') '=================== Continue computing =================='
+                    write(*,'(A)') '========================================================='
+                endif
+                call read_exact_continue(step, time, isContinue, l_tau, l_ave, l_start_ave)
+                l_any = .true.
+                l_exact = .true.
+            else
+                if (rank_count > 1) then
+                    call parallel_abort('MPI restart requires the original block layout, geometry, and order')
+                endif
+                write(*,'(A)') '========================================================='
+                write(*,'(A)') '============ Continue computing (interpolate) ==========='
+                write(*,'(A)') '========================================================='
+                ! read continue file for interpolation onto a different grid layout (single rank only)
+                open(unit=idfile,file='./DatContinue/continue',form='unformatted',status='old',access='stream',action='read')
+                read(idfile) nblocks,step,time
+                allocate(LBMblks_tmp(nblocks),sortdh(nblocks),coor_max(1:3,nblocks))
+                do iblock = 1,nblocks
+                    call LBMblks_tmp(iblock)%read_continue(idfile)
+                enddo
+                inquire(unit=idfile, pos=filePos, size=fileSize)
+                if (filePos <= fileSize) then
+                    call Read_solid_cont(idfile)
+                else
+                    call Read_solid_cont(idfile)
+                endif
+                close(idfile)
+                ! sort the blocks according to dh
+                do iblock = 1,nblocks
+                    sortdh(iblock) = iblock
+                enddo
+                do i = 1, nblocks-1
+                do j = i+1, nblocks
+                    if (LBMblks_tmp(sortdh(i))%dh > LBMblks_tmp(sortdh(j))%dh) then
+                        index_tmp = sortdh(i)
+                        sortdh(i) = sortdh(j)
+                        sortdh(j) = index_tmp
+                    end if
+                end do
+                end do
+                ! calculate the max coordinates of each blocks
+                do iblock = 1,nblocks
+                    coor_max(1,iblock) = LBMblks_tmp(iblock)%xmin + (LBMblks_tmp(iblock)%xDim - 1) * LBMblks_tmp(iblock)%dh
+                    coor_max(2,iblock) = LBMblks_tmp(iblock)%ymin + (LBMblks_tmp(iblock)%yDim - 1) * LBMblks_tmp(iblock)%dh
+                    coor_max(3,iblock) = LBMblks_tmp(iblock)%zmin + (LBMblks_tmp(iblock)%zDim - 1) * LBMblks_tmp(iblock)%dh
+                enddo
+                ! interpolate from the continue file
+                do i = 1,m_nblocks
+                    !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,j,j2,xCoord,yCoord,zCoord,indexs,coeffs)
+                    do x=1,LBMblks(i)%xDim
+                        xCoord = LBMblks(i)%xmin + (x - 1) * LBMblks(i)%dh
+                    do y=1,LBMblks(i)%yDim
+                        yCoord = LBMblks(i)%ymin + (y - 1) * LBMblks(i)%dh
+                    do z=1,LBMblks(i)%zDim
+                        zCoord = LBMblks(i)%zmin + (z - 1) * LBMblks(i)%dh
+                        ! judge in which fluid block
+                        do j = 1,nblocks
+                            j2 = sortdh(j)
+                            if(zCoord .ge. LBMblks_tmp(j2)%zmin .and. zCoord .le. coor_max(3,j2) .and. &
+                               yCoord .ge. LBMblks_tmp(j2)%ymin .and. yCoord .le. coor_max(2,j2) .and. &
+                               xCoord .ge. LBMblks_tmp(j2)%xmin .and. xCoord .le. coor_max(1,j2)) then
+                                ! calculate the interpolation coefficients of the 8 around points
+                                coeffs(1) = (xCoord - LBMblks_tmp(j2)%xmin) / LBMblks_tmp(j2)%dh
+                                coeffs(2) = (yCoord - LBMblks_tmp(j2)%ymin) / LBMblks_tmp(j2)%dh
+                                coeffs(3) = (zCoord - LBMblks_tmp(j2)%zmin) / LBMblks_tmp(j2)%dh
+                                indexs(1) = floor(coeffs(1))
+                                indexs(3) = floor(coeffs(2))
+                                indexs(5) = floor(coeffs(3))
+                                if(indexs(1).eq.(LBMblks_tmp(j2)%xDim-1)) indexs(1) = indexs(1) - 1  ! x
+                                if(indexs(3).eq.(LBMblks_tmp(j2)%yDim-1)) indexs(3) = indexs(3) - 1  ! y
+                                if(indexs(5).eq.(LBMblks_tmp(j2)%zDim-1)) indexs(5) = indexs(5) - 1  ! z
+                                coeffs(1) = coeffs(1) - dble(indexs(1))
+                                coeffs(2) = coeffs(2) - dble(indexs(3))
+                                coeffs(3) = coeffs(3) - dble(indexs(5))
+                                ! calculate the indexs of the 8 around points
+                                indexs(1) = indexs(1) + 1  ! x-1
+                                indexs(2) = indexs(1) + 1  ! x
+                                indexs(3) = indexs(3) + 1  ! y-1
+                                indexs(4) = indexs(3) + 1  ! y
+                                indexs(5) = indexs(5) + 1  ! z-1
+                                indexs(6) = indexs(5) + 1  ! z
+                                ! interpolate the fIn from the 8 around points
+                                LBMblks(i)%fIn(z,y,x,:) = LBMblks_tmp(j2)%fIn(indexs(5),indexs(3),indexs(1),:) * (1 - coeffs(3)) * (1 - coeffs(2)) * (1 - coeffs(1)) + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(5),indexs(3),indexs(2),:) * (1 - coeffs(3)) * (1 - coeffs(2)) *      coeffs(1)  + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(5),indexs(4),indexs(1),:) * (1 - coeffs(3)) *      coeffs(2)  * (1 - coeffs(1)) + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(5),indexs(4),indexs(2),:) * (1 - coeffs(3)) *      coeffs(2)  *      coeffs(1)  + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(6),indexs(3),indexs(1),:) *      coeffs(3)  * (1 - coeffs(2)) * (1 - coeffs(1)) + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(6),indexs(3),indexs(2),:) *      coeffs(3)  * (1 - coeffs(2)) *      coeffs(1)  + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(6),indexs(4),indexs(1),:) *      coeffs(3)  *      coeffs(2)  * (1 - coeffs(1)) + &
+                                                          LBMblks_tmp(j2)%fIn(indexs(6),indexs(4),indexs(2),:) *      coeffs(3)  *      coeffs(2)  *      coeffs(1)
+
+                                exit
+                            endif
+                        enddo
+                    enddo
+                    enddo
+                    enddo
+                    !$OMP END PARALLEL DO
+                enddo
+                do iblock = 1,nblocks
+                    deallocate(LBMblks_tmp(iblock)%fIn)
+                enddo
+                deallocate(LBMblks_tmp,sortdh,coor_max)
+                l_any = .true.
+                l_exact = .false.
+                l_tau = .false.
+                l_ave = .false.
+            endif
+        else
+            step = 0
+            time = 0.0d0
+            if (is_root) then
+                if(isContinue .ge. 1) then
+                    write(*,'(A)') '========================================================='
+                    write(*,*) 'Warning: the continue file is not found in DatContinue!'
+                endif
+                write(*,'(A)') '========================================================='
+                write(*,'(A)') '====================== New computing ===================='
+                write(*,'(A)') '========================================================='
+            endif
         endif
+        if (present(continued_any)) continued_any = l_any
+        if (present(continued_exact)) continued_exact = l_exact
+        if (present(restored_tau)) restored_tau = l_tau
+        if (present(restored_ave)) restored_ave = l_ave
+        if (present(saved_start_ave)) saved_start_ave = l_start_ave
     END SUBROUTINE
+
+    subroutine read_exact_continue(step, time, isContinue, restored_tau, restored_ave, saved_start_ave)
+        use SolidBody, only: Read_solid_cont, Read_magtense_cont_ext
+        integer, intent(out) :: step, saved_start_ave
+        real(8), intent(out) :: time
+        integer, intent(in) :: isContinue
+        logical, intent(out) :: restored_tau, restored_ave
+        integer, parameter :: idfile = 13
+        integer :: blocks, iblock, q, comp, dims(3), status, storage
+        integer :: ext_blocks, blk_id, blk_has_ave, ext_hdr_len, sub_hdr_len
+        integer(8) :: start, file_size, plane, field_size, offset, next_block, ext_pos, sub_pos
+        real(8) :: geometry(4)
+        character(len=16) :: sig
+        logical :: any_ave_blk, all_ave_ok
+
+        step = 0
+        time = 0.0d0
+        restored_tau = .false.
+        restored_ave = .false.
+        saved_start_ave = 0
+        any_ave_blk = .false.
+        all_ave_ok = .true.
+
+        open(unit=idfile, file='./DatContinue/continue', form='unformatted', status='old', access='stream', action='read', iostat=status)
+        if (status /= 0) call parallel_abort('Cannot open DatContinue/continue')
+        read(idfile, iostat=status) blocks, step, time
+        if (status /= 0) call parallel_abort('Cannot read checkpoint header')
+        if (blocks /= m_nblocks) call parallel_abort('Exact restart requires the original block layout')
+        inquire(unit=idfile, size=file_size)
+        inquire(unit=idfile, pos=next_block)
+        inquire(iolength=storage) 0.0d0
+        do iblock = 1, m_nblocks
+            associate(b => LBMblks(iblock))
+                read(idfile, pos=next_block, iostat=status) geometry, dims
+                if (status /= 0) call parallel_abort('Cannot read checkpoint block header')
+                if (any(dims /= [b%global_nx, b%yDim, b%zDim]) .or. &
+                    any(abs(geometry - [b%global_xmin, b%ymin, b%zmin, b%dh]) > MachineTolerace)) then
+                    call parallel_abort('Exact restart requires the original block geometry and order')
+                endif
+                inquire(unit=idfile, pos=start)
+                plane = int(storage, 8) * int(b%yDim, 8) * int(b%zDim, 8)
+                field_size = plane * int(b%global_nx, 8)
+                if (start - 1 + field_size * (lbmDim + 1) > file_size) call parallel_abort('Incomplete fluid checkpoint')
+                do q = 0, lbmDim
+                    offset = start + int(q, 8) * field_size + int(b%first_x - 1, 8) * plane
+                    read(idfile, pos=offset, iostat=status) b%fIn(:,:,:,q)
+                    if (status /= 0) call parallel_abort('Cannot read local slab from checkpoint')
+                enddo
+                next_block = start + field_size * (lbmDim + 1)
+            end associate
+        enddo
+        if (next_block <= file_size) then
+            read(idfile, pos=next_block)
+            call Read_solid_cont(idfile)
+        else
+            call Read_solid_cont(idfile)
+        endif
+
+        ! Optional backward-compatible fluid extension trailer (FLUID-EXT-V1)
+        inquire(unit=idfile, pos=ext_pos)
+        inquire(iolength=ext_hdr_len) FluidExtSignature, ext_blocks, saved_start_ave
+        inquire(iolength=sub_hdr_len) blk_id, blk_has_ave
+        if (ext_pos > 0_8 .and. ext_pos - 1_8 + int(ext_hdr_len, 8) <= file_size) then
+            read(idfile, pos=ext_pos, iostat=status) sig, ext_blocks, saved_start_ave
+            if (status == 0 .and. sig == FluidExtSignature) then
+                if (ext_blocks /= m_nblocks) call parallel_abort('Checkpoint extension block count mismatch')
+                inquire(unit=idfile, pos=sub_pos)
+                do iblock = 1, m_nblocks
+                    associate(b => LBMblks(iblock))
+                        if (sub_pos - 1_8 + int(sub_hdr_len, 8) > file_size) then
+                            call parallel_abort('Incomplete checkpoint extension block header')
+                        endif
+                        read(idfile, pos=sub_pos, iostat=status) blk_id, blk_has_ave
+                        if (status /= 0 .or. blk_id /= b%ID) then
+                            call parallel_abort('Checkpoint extension block ID mismatch')
+                        endif
+                        inquire(unit=idfile, pos=start)
+                        plane = int(storage, 8) * int(b%yDim, 8) * int(b%zDim, 8)
+                        field_size = plane * int(b%global_nx, 8)
+                        if (start - 1_8 + field_size > file_size) then
+                            call parallel_abort('Incomplete checkpoint extension tau_all field')
+                        endif
+                        offset = start + int(b%first_x - 1, 8) * plane
+                        read(idfile, pos=offset, iostat=status) b%tau_all
+                        if (status /= 0) call parallel_abort('Cannot read local tau_all slab from checkpoint')
+                        sub_pos = start + field_size
+                        if (allocated(b%uuu_ave)) any_ave_blk = .true.
+                        if (blk_has_ave == 1) then
+                            if (sub_pos - 1_8 + 9_8 * field_size > file_size) then
+                                call parallel_abort('Incomplete checkpoint extension uuu_ave field')
+                            endif
+                            if (allocated(b%uuu_ave) .and. isContinue == 1) then
+                                do comp = 1, 9
+                                    offset = sub_pos + int(comp - 1, 8) * field_size + int(b%first_x - 1, 8) * plane
+                                    read(idfile, pos=offset, iostat=status) b%uuu_ave(:,:,:,comp)
+                                    if (status /= 0) call parallel_abort('Cannot read local uuu_ave slab from checkpoint')
+                                enddo
+                            endif
+                            sub_pos = sub_pos + 9_8 * field_size
+                        else
+                            if (allocated(b%uuu_ave)) all_ave_ok = .false.
+                        endif
+                    end associate
+                enddo
+                restored_tau = .true.
+                restored_ave = any_ave_blk .and. all_ave_ok .and. (isContinue == 1)
+                call Read_magtense_cont_ext(idfile, sub_pos, file_size)
+            else
+                saved_start_ave = 0
+            endif
+        endif
+        close(idfile)
+        if (is_root) then
+            if (restored_tau) then
+                write(*,'(A,I0,A)') 'Exact restart at step ', step, ' (with tau_all restored)'
+            else
+                write(*,'(A,I0,A)') 'Exact restart at step ', step, ' (legacy checkpoint; LES tau_all will be reconstructed)'
+            endif
+        endif
+    end subroutine
 
     !=================================================================================================
     ! Functions to iterate over each block
@@ -263,25 +511,41 @@ module FluidDomain
         enddo
     END SUBROUTINE
 
-    SUBROUTINE write_continue_blocks(step,time)
-        use SolidBody, only: Write_solid_cont
+    SUBROUTINE write_continue_blocks(step,time,start_ave)
+        use SolidBody, only: Write_solid_cont, Write_magtense_cont_ext
         implicit none
-        real(8):: time
-        integer:: step,i,iblock
+        real(8),intent(in):: time
+        integer,intent(in):: step
+        integer,intent(in),optional:: start_ave
+        integer:: i,iblock,io_status,ave_start_val
         integer,parameter::nameLen=10,idfile=13
         character(len=nameLen):: fileName
+        ave_start_val = 0
+        if (present(start_ave)) ave_start_val = start_ave
         write(filename,'(I10)') nint(time*1d5)
         fileName = adjustr(fileName)
         do  i=1,nameLen
             if(fileName(i:i)==' ') fileName(i:i)='0'
         enddo
-        open(idfile,file='./DatContinue/continue'//trim(fileName),form='unformatted',access='stream')
-        write(idfile) m_nblocks,step,time
+        if (is_root) then
+            open(idfile,file='./DatContinue/continue'//fileName,form='unformatted',access='stream',status='replace',iostat=io_status)
+            if (io_status /= 0) call parallel_abort('Cannot open checkpoint output')
+            write(idfile) m_nblocks,step,time
+        endif
         do iblock = 1,m_nblocks
             call LBMblks(iblock)%write_continue(idfile)
         enddo
-        call Write_solid_cont(idfile)
-        close(idfile)
+        if (is_root) then
+            call Write_solid_cont(idfile)
+            write(idfile) FluidExtSignature, m_nblocks, ave_start_val
+        endif
+        do iblock = 1,m_nblocks
+            call LBMblks(iblock)%write_continue_ext(idfile)
+        enddo
+        if (is_root) then
+            call Write_magtense_cont_ext(idfile)
+            close(idfile)
+        endif
     END SUBROUTINE
 
     SUBROUTINE update_volume_force_blocks()
@@ -351,14 +615,16 @@ module FluidDomain
         real(8),intent(in):: time
         integer:: iblock
         real(8):: waittime,time_begine,time_end
-        call get_now_time(time_begine)
-        do iblock = 1,m_nblocks
-            call mywait()
-        enddo
-        call get_now_time(time_end)
-        waittime = time_end - time_begine
-        if(waittime.gt.1.d-1) then
-            write(*,'(A,F7.2,A)')'Waiting ', waittime, 's for previous outflow finishing.'
+        if (.not. mpi_enabled) then
+            call get_now_time(time_begine)
+            do iblock = 1,m_nblocks
+                call mywait()
+            enddo
+            call get_now_time(time_end)
+            waittime = time_end - time_begine
+            if(waittime.gt.1.d-1) then
+                write(*,'(A,F7.2,A)')'Waiting ', waittime, 's for previous outflow finishing.'
+            endif
         endif
         do iblock = 1,m_nblocks
             call LBMblks(iblock)%write_flow(time)
@@ -390,10 +656,10 @@ module FluidDomain
             allocate(this%uuu_ave(this%zDim,this%yDim,this%xDim,1:9))
         endif
         ! allocate output workspace
-        xmin = 1 + this%offsetOutput
+        xmin = max(1, 2 + this%offsetOutput - this%first_x)
         ymin = 1 + this%offsetOutput
         zmin = 1 + this%offsetOutput
-        xmax = this%xDim - this%offsetOutput
+        xmax = min(this%xDim, this%global_nx - this%offsetOutput - this%first_x + 1)
         ymax = this%yDim - this%offsetOutput
         zmax = this%zDim - this%offsetOutput
         if(this%outputtype .ge. 2) then
@@ -404,6 +670,12 @@ module FluidDomain
         ! allocate mesh partition
         allocate(this%OMPpartition(1:m_npsize),this%OMPparindex(1:m_npsize+1),this%OMPeid(1:m_npsize))
         allocate(this%OMPedge(1:this%zDim,1:this%yDim, 1:m_npsize))
+        if (rank_count > 1) then
+            allocate(this%send_planes(this%zDim,this%yDim,5), this%receive_planes(this%zDim,this%yDim,5))
+            if (this%iCollidModel == 14 .or. this%iCollidModel == 15) then
+                allocate(this%velocity_halo(this%zDim,this%yDim,3,2))
+            endif
+        endif
         call OMPPrePartition(this%xDim, m_npsize, this%OMPpartition, this%OMPparindex)
 
         contains
@@ -572,6 +844,7 @@ module FluidDomain
         class(LBMBlock), intent(inout) :: this
         integer:: x,y,z
         if (this%BndConds(1) .eq. BCstationary_Wall_halfway .or. this%BndConds(1) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwx1)) allocate(this%fIn_hwx1(0:lbmDim,this%zDim,this%yDim))
             do y = 1,this%yDim
             do z = 1,this%zDim
                 this%fIn_hwx1(0:lbmDim,z,y) = this%fIn(z,y,1,0:lbmDim)
@@ -579,6 +852,7 @@ module FluidDomain
             enddo
         endif
         if (this%BndConds(2) .eq. BCstationary_Wall_halfway .or. this%BndConds(2) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwx2)) allocate(this%fIn_hwx2(0:lbmDim,this%zDim,this%yDim))
             do y = 1,this%yDim
             do z = 1,this%zDim
                 this%fIn_hwx2(0:lbmDim,z,y) = this%fIn(z,y,this%xDim,0:lbmDim)
@@ -586,6 +860,7 @@ module FluidDomain
             enddo
         endif
         if (this%BndConds(3) .eq. BCstationary_Wall_halfway .or. this%BndConds(3) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwy1)) allocate(this%fIn_hwy1(0:lbmDim,this%zDim,this%xDim))
             do x = 1,this%xDim
             do z = 1,this%zDim
                 this%fIn_hwy1(0:lbmDim,z,x) = this%fIn(z,1,x,0:lbmDim)
@@ -593,6 +868,7 @@ module FluidDomain
             enddo
         endif
         if (this%BndConds(4) .eq. BCstationary_Wall_halfway .or. this%BndConds(4) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwy2)) allocate(this%fIn_hwy2(0:lbmDim,this%zDim,this%xDim))
             do x = 1,this%xDim
             do z = 1,this%zDim
                 this%fIn_hwy2(0:lbmDim,z,x) = this%fIn(z,this%yDim,x,0:lbmDim)
@@ -600,6 +876,7 @@ module FluidDomain
             enddo
         endif
         if (this%BndConds(5) .eq. BCstationary_Wall_halfway .or. this%BndConds(5) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwz1)) allocate(this%fIn_hwz1(0:lbmDim,this%yDim,this%xDim))
             do x = 1,this%xDim
             do y = 1,this%yDim
                 this%fIn_hwz1(0:lbmDim,y,x) = this%fIn(1,y,x,0:lbmDim)
@@ -607,6 +884,7 @@ module FluidDomain
             enddo
         endif
         if (this%BndConds(6) .eq. BCstationary_Wall_halfway .or. this%BndConds(6) .eq. BCmoving_Wall_halfway) then
+            if (.not. allocated(this%fIn_hwz2)) allocate(this%fIn_hwz2(0:lbmDim,this%yDim,this%xDim))
             do x = 1,this%xDim
             do y = 1,this%yDim
                 this%fIn_hwz2(0:lbmDim,y,x) = this%fIn(this%zDim,y,x,0:lbmDim)
@@ -1214,13 +1492,19 @@ module FluidDomain
         real(8):: uSqr,uxyz(0:lbmDim),fEq(0:lbmDim),Flb(0:lbmDim),dt3,omega,f_1,csmag_const
         real(8):: Sv(0:lbmDim),mneq(0:lbmDim),mF(0:lbmDim)
         integer:: x,y,z
+        if (allocated(this%velocity_halo)) then
+            this%send_planes(:,:,1:3) = this%uuu(:,:,this%xDim,1:3)
+            call exchange_planes(this%send_planes(:,:,1:3), this%velocity_halo(:,:,1:3,1), 1)
+            this%send_planes(:,:,1:3) = this%uuu(:,:,1,1:3)
+            call exchange_planes(this%send_planes(:,:,1:3), this%velocity_halo(:,:,1:3,2), -1)
+        endif
         dt3 = 3.d0*this%dh
         if (this%params(1) > 0.d0) then
             csmag_const = 2.0d0 * this%params(1) * this%params(1) * dsqrt(2.d0) * 9.d0
         else
             csmag_const = CsmagConst
         endif
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fEq,Flb,omega,Sv,mneq,mF)
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fEq,Flb,omega,f_1,Sv,mneq,mF)
         do    x = 1, this%xDim
         do    y = 1, this%yDim
         do    z = 1, this%zDim
@@ -1380,21 +1664,9 @@ module FluidDomain
             else
                 oy = onesid_diff(this%uuu(z0,y0,x0,1),this%uuu(z0-1,y0,x0,1),this%uuu(z0-2,y0,x0,1),invdh)
             endif
-            if (x0.gt.1.and.x0.lt.this%xDim) then
-                oy = 0.5d0*(oy - center_diff(this%uuu(z0,y0,x0+1,3),this%uuu(z0,y0,x0-1,3),invdh))
-            elseif (x0.eq.1) then
-                oy = 0.5d0*(oy - onesid_diff(this%uuu(z0,y0,x0,3),this%uuu(z0,y0,x0+1,3),this%uuu(z0,y0,x0+2,3),invdh))
-            else
-                oy = 0.5d0*(oy - onesid_diff(this%uuu(z0,y0,x0,3),this%uuu(z0,y0,x0-1,3),this%uuu(z0,y0,x0-2,3),invdh))
-            endif
+            oy = 0.5d0*(oy - x_difference(z0,y0,x0,3,invdh))
             ! compute omega_y
-            if (x0.gt.1.and.x0.lt.this%xDim) then
-                oz = center_diff(this%uuu(z0,y0,x0+1,2),this%uuu(z0,y0,x0-1,2),invdh)
-            elseif (x0.eq.1) then
-                oz = onesid_diff(this%uuu(z0,y0,x0,2),this%uuu(z0,y0,x0+1,2),this%uuu(z0,y0,x0+2,2),invdh)
-            else
-                oz = onesid_diff(this%uuu(z0,y0,x0,2),this%uuu(z0,y0,x0-1,2),this%uuu(z0,y0,x0-2,2),invdh)
-            endif
+            oz = x_difference(z0,y0,x0,2,invdh)
             if (y0.gt.1.and.y0.lt.this%yDim) then
                 oz = 0.5d0*(oz - center_diff(this%uuu(z0,y0+1,x0,1),this%uuu(z0,y0-1,x0,1),invdh))
             elseif (y0.eq.1) then
@@ -1449,6 +1721,30 @@ module FluidDomain
             real(8):: onesid_diff,g1,g2,g3,invdx
             onesid_diff = (-3.0d0*g1 + 4.0d0*g2 - g3)*invdx
         END FUNCTION
+        real(8) function x_difference(z,y,x,c,invdh)
+            integer, intent(in) :: z,y,x,c
+            real(8), intent(in) :: invdh
+            integer :: global_x
+            real(8) :: left, right
+            global_x = this%first_x + x - 1
+            if (global_x == 1) then
+                x_difference = onesid_diff(this%uuu(z,y,x,c),this%uuu(z,y,x+1,c),this%uuu(z,y,x+2,c),invdh)
+            elseif (global_x == this%global_nx) then
+                x_difference = onesid_diff(this%uuu(z,y,x,c),this%uuu(z,y,x-1,c),this%uuu(z,y,x-2,c),invdh)
+            else
+                if (x == 1) then
+                    left = this%velocity_halo(z,y,c,1)
+                else
+                    left = this%uuu(z,y,x-1,c)
+                endif
+                if (x == this%xDim) then
+                    right = this%velocity_halo(z,y,c,2)
+                else
+                    right = this%uuu(z,y,x+1,c)
+                endif
+                x_difference = center_diff(right,left,invdh)
+            endif
+        end function
         SUBROUTINE vrem(x0,y0,z0,omega0)
             USE, INTRINSIC :: IEEE_ARITHMETIC
             implicit none
@@ -1459,19 +1755,9 @@ module FluidDomain
             real(8):: invdh,tau__
             integer:: x0,y0,z0
             invdh = this%dh
-            if (x0.gt.1.and.x0.lt.this%xDim) then
-                a11 = 0.5d0*center_diff(this%uuu(z0,y0,x0+1,1),this%uuu(z0,y0,x0-1,1),invdh)
-                a21 = 0.5d0*center_diff(this%uuu(z0,y0,x0+1,2),this%uuu(z0,y0,x0-1,2),invdh)
-                a31 = 0.5d0*center_diff(this%uuu(z0,y0,x0+1,3),this%uuu(z0,y0,x0-1,3),invdh)
-            elseif (x0.eq.1) then
-                a11 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,1),this%uuu(z0,y0,x0+1,1),this%uuu(z0,y0,x0+2,1),invdh)
-                a21 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,2),this%uuu(z0,y0,x0+1,2),this%uuu(z0,y0,x0+2,2),invdh)
-                a31 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,3),this%uuu(z0,y0,x0+1,3),this%uuu(z0,y0,x0+2,3),invdh)
-            else
-                a11 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,1),this%uuu(z0,y0,x0-1,1),this%uuu(z0,y0,x0-2,1),invdh)
-                a21 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,2),this%uuu(z0,y0,x0-1,2),this%uuu(z0,y0,x0-2,2),invdh)
-                a31 = 0.5d0*onesid_diff(this%uuu(z0,y0,x0,3),this%uuu(z0,y0,x0-1,3),this%uuu(z0,y0,x0-2,3),invdh)
-            endif
+            a11 = 0.5d0*x_difference(z0,y0,x0,1,invdh)
+            a21 = 0.5d0*x_difference(z0,y0,x0,2,invdh)
+            a31 = 0.5d0*x_difference(z0,y0,x0,3,invdh)
             if (y0.gt.1.and.y0.lt.this%yDim) then
                 a12 = 0.5d0*center_diff(this%uuu(z0,y0+1,x0,1),this%uuu(z0,y0-1,x0,1),invdh)
                 a22 = 0.5d0*center_diff(this%uuu(z0,y0+1,x0,2),this%uuu(z0,y0-1,x0,2),invdh)
@@ -1531,11 +1817,37 @@ module FluidDomain
     SUBROUTINE streaming_(this)
         implicit none
         class(LBMBlock), intent(inout) :: this
-        integer:: i
-        do  i=0,lbmDim
+        integer, parameter :: x_pos_dirs(5) = [1, 7, 9, 11, 13]
+        integer, parameter :: x_neg_dirs(5) = [2, 8, 10, 12, 14]
+        integer:: i, k
+        do i = 0, lbmDim
             call swapzy(this%fIn, ee(i,3), ee(i,2), i, this%zDim, this%yDim, this%xDim, lbmDim)
-            call swapx(this%fIn, ee(i,1), i, this%zDim, this%yDim, this%xDim, lbmDim, this%OMPparindex, this%OMPeid, this%OMPedge)
         enddo
+        if (rank_count > 1) then
+            do k = 1, 5
+                this%send_planes(:,:,k) = this%fIn(:,:,this%xDim,x_pos_dirs(k))
+            enddo
+            call exchange_planes(this%send_planes, this%receive_planes, 1)
+            do k = 1, 5
+                call swapx(this%fIn, 1, x_pos_dirs(k), this%zDim, this%yDim, this%xDim, lbmDim, this%OMPparindex, this%OMPeid, this%OMPedge)
+                this%fIn(:,:,1,x_pos_dirs(k)) = this%receive_planes(:,:,k)
+            enddo
+            do k = 1, 5
+                this%send_planes(:,:,k) = this%fIn(:,:,1,x_neg_dirs(k))
+            enddo
+            call exchange_planes(this%send_planes, this%receive_planes, -1)
+            do k = 1, 5
+                call swapx(this%fIn, -1, x_neg_dirs(k), this%zDim, this%yDim, this%xDim, lbmDim, this%OMPparindex, this%OMPeid, this%OMPedge)
+                this%fIn(:,:,this%xDim,x_neg_dirs(k)) = this%receive_planes(:,:,k)
+            enddo
+        else
+            do k = 1, 5
+                call swapx(this%fIn, 1, x_pos_dirs(k), this%zDim, this%yDim, this%xDim, lbmDim, this%OMPparindex, this%OMPeid, this%OMPedge)
+            enddo
+            do k = 1, 5
+                call swapx(this%fIn, -1, x_neg_dirs(k), this%zDim, this%yDim, this%xDim, lbmDim, this%OMPparindex, this%OMPeid, this%OMPedge)
+            enddo
+        endif
 
         contains
 
@@ -1648,19 +1960,25 @@ module FluidDomain
         real(8), intent(in):: time
         integer:: x,y,z,pid,i
         real(8)::xmin,ymin,zmin
-        integer::nxs,nxe,nys,nye,nzs,nze
+        integer::nxs,nxe,nys,nye,nzs,nze,nx,ny,nz
+        real(4), allocatable :: global(:,:,:)
+        integer :: io_status
         integer,parameter::nameLen=10,blockLen=3,idfile=100
         character (LEN=nameLen):: fileName
         character (LEN=blockLen):: blockName
         real(8):: invUref,invUrefs
         if(this%outputtype .lt. 1) return
-        nxs  = 1 + this%offsetOutput
+        nxs  = max(1, 2 + this%offsetOutput - this%first_x)
         nys  = 1 + this%offsetOutput
         nzs  = 1 + this%offsetOutput
-        nxe  = this%xDim - this%offsetOutput
+        nxe  = min(this%xDim, this%global_nx - this%offsetOutput - this%first_x + 1)
         nye  = this%yDim - this%offsetOutput
         nze  = this%zDim - this%offsetOutput
-        xmin = this%xmin + this%offsetOutput * this%dh
+        xmin = this%global_xmin + this%offsetOutput * this%dh
+        nx = this%global_nx - 2*this%offsetOutput
+        ny = nye - nys + 1
+        nz = nze - nzs + 1
+        if (min(nx,ny,nz) < 1) call parallel_abort('Invalid flow output dimensions')
         ymin = this%ymin + this%offsetOutput * this%dh
         zmin = this%zmin + this%offsetOutput * this%dh
 
@@ -1672,9 +1990,9 @@ module FluidDomain
             do x=nxs, nxe
                 do y=nys, nye
                     do z=nzs, nze
-                        this%outtmp(z,y,x,1) = this%uuu(z,y,x,1)*invUref !u
-                        this%outtmp(z,y,x,2) = this%uuu(z,y,x,2)*invUref !v
-                        this%outtmp(z,y,x,3) = this%uuu(z,y,x,3)*invUref !w
+                        this%outtmp(z,y,x,1) = real(this%uuu(z,y,x,1)*invUref, 4) !u
+                        this%outtmp(z,y,x,2) = real(this%uuu(z,y,x,2)*invUref, 4) !v
+                        this%outtmp(z,y,x,3) = real(this%uuu(z,y,x,3)*invUref, 4) !w
                     enddo
                 enddo
             enddo
@@ -1685,9 +2003,9 @@ module FluidDomain
             do x=nxs, nxe
                 do y=nys, nye
                     do z=nzs, nze
-                        this%outtmp(z,y,x,4) = this%uuu_ave(z,y,x,1)*invUref  !<u>
-                        this%outtmp(z,y,x,5) = this%uuu_ave(z,y,x,2)*invUref  !<v>
-                        this%outtmp(z,y,x,6) = this%uuu_ave(z,y,x,3)*invUref  !<w>
+                        this%outtmp(z,y,x,4) = real(this%uuu_ave(z,y,x,1)*invUref, 4)  !<u>
+                        this%outtmp(z,y,x,5) = real(this%uuu_ave(z,y,x,2)*invUref, 4)  !<v>
+                        this%outtmp(z,y,x,6) = real(this%uuu_ave(z,y,x,3)*invUref, 4)  !<w>
                     enddo
                 enddo
             enddo
@@ -1696,9 +2014,9 @@ module FluidDomain
             do x=nxs, nxe
                 do y=nys, nye
                     do z=nzs, nze
-                        this%outtmp(z,y,x,7) = this%uuu_ave(z,y,x,4)*invUrefs  !<uu>
-                        this%outtmp(z,y,x,8) = this%uuu_ave(z,y,x,5)*invUrefs  !<vv>
-                        this%outtmp(z,y,x,9) = this%uuu_ave(z,y,x,6)*invUrefs  !<ww>
+                        this%outtmp(z,y,x,7) = real(this%uuu_ave(z,y,x,4)*invUrefs, 4)  !<uu>
+                        this%outtmp(z,y,x,8) = real(this%uuu_ave(z,y,x,5)*invUrefs, 4)  !<vv>
+                        this%outtmp(z,y,x,9) = real(this%uuu_ave(z,y,x,6)*invUrefs, 4)  !<ww>
                     enddo
                 enddo
             enddo
@@ -1707,47 +2025,61 @@ module FluidDomain
             do x=nxs, nxe
                 do y=nys, nye
                     do z=nzs, nze
-                        this%outtmp(z,y,x,10) = this%uuu_ave(z,y,x,7)*invUrefs  !<uv>
-                        this%outtmp(z,y,x,11) = this%uuu_ave(z,y,x,8)*invUrefs  !<uw>
-                        this%outtmp(z,y,x,12) = this%uuu_ave(z,y,x,9)*invUrefs  !<vw>
+                        this%outtmp(z,y,x,10) = real(this%uuu_ave(z,y,x,7)*invUrefs, 4)  !<uv>
+                        this%outtmp(z,y,x,11) = real(this%uuu_ave(z,y,x,8)*invUrefs, 4)  !<uw>
+                        this%outtmp(z,y,x,12) = real(this%uuu_ave(z,y,x,9)*invUrefs, 4)  !<vw>
                     enddo
                 enddo
             enddo
             !$OMP END PARALLEL DO
         endif
-        call myfork(pid)
-        if(pid.eq.0) then
-            if(this%outputtype .ne. 2) then
-                write(fileName,'(I10)') nint(time/flow%Tref*1d5)
-                fileName = adjustr(fileName)
-                do  i=1,nameLen
-                    if(fileName(i:i)==' ')fileName(i:i)='0'
-                enddo
-                write(blockName,'(I3)') this%ID
-                blockName = adjustr(blockName)
-                do  i=1,blockLen
-                    if(blockName(i:i)==' ')blockName(i:i)='0'
-                enddo
-                open(idfile,file='./DatFlow/Flow'//trim(fileName)//'_b'//blockName,form='unformatted',access='stream')
-                nxe = nxe-nxs+1
-                nye = nye-nys+1
-                nze = nze-nzs+1
-                WRITE(idfile) nxe,nye,nze,this%ID
-                WRITE(idfile) xmin,ymin,zmin,this%dh
-                write(idfile) this%outtmp(:,:,:,1),this%outtmp(:,:,:,2),this%outtmp(:,:,:,3)
-                close(idfile)
-            endif
-            if(this%outputtype .ge. 2) then
-                open(idfile,file='./DatFlow/MeanFlow_b'//blockName,form='unformatted',access='stream')
-                WRITE(idfile) nxe,nye,nze,this%ID
-                WRITE(idfile) xmin,ymin,zmin,this%dh
-                write(idfile) this%outtmp(:,:,:,4),this%outtmp(:,:,:,5),this%outtmp(:,:,:,6)
-                write(idfile) this%outtmp(:,:,:,7),this%outtmp(:,:,:,8),this%outtmp(:,:,:,9)
-                write(idfile) this%outtmp(:,:,:,10),this%outtmp(:,:,:,11),this%outtmp(:,:,:,12)
-                close(idfile)
-            endif
-            call myexit(0)
+        if (.not. mpi_enabled) then
+            call myfork(pid)
+            if (pid /= 0) return
         endif
+        if (rank_count > 1) then
+            if (is_root) then
+                allocate(global(nz,ny,nx))
+            else
+                allocate(global(0,0,0))
+            endif
+        endif
+        write(fileName,'(I10.10)') nint(time/flow%Tref*1d5)
+        write(blockName,'(I3.3)') this%ID
+        if (this%outputtype /= 2) then
+            call open_flow_file('./DatFlow/Flow'//fileName//'_b'//blockName)
+            do i = 1, 3
+                call write_field(i)
+            enddo
+            if (is_root) close(idfile)
+        endif
+        if (this%outputtype >= 2) then
+            call open_flow_file('./DatFlow/MeanFlow_b'//blockName)
+            do i = 4, 12
+                call write_field(i)
+            enddo
+            if (is_root) close(idfile)
+        endif
+        if (.not. mpi_enabled) call myexit(0)
+    contains
+        subroutine open_flow_file(path)
+            character(*), intent(in) :: path
+            if (.not. is_root) return
+            open(idfile,file=path,form='unformatted',access='stream',status='replace',iostat=io_status)
+            if (io_status /= 0) call parallel_abort('Cannot open '//path)
+            write(idfile) nx,ny,nz,this%ID
+            write(idfile) xmin,ymin,zmin,this%dh
+        end subroutine
+
+        subroutine write_field(field)
+            integer, intent(in) :: field
+            if (rank_count > 1) then
+                call gather_field(this%outtmp(:,:,:,field), global, this%global_nx, this%offsetOutput)
+                if (is_root) write(idfile) global
+            else
+                write(idfile) this%outtmp(:,:,:,field)
+            endif
+        end subroutine
     END SUBROUTINE write_flow_
 
     subroutine ComputeFieldStat_(this)
@@ -1771,8 +2103,11 @@ module FluidDomain
                 enddo
             enddo
             !$OMP END PARALLEL DO
-            uL2(i) = dsqrt(uL2(i) / (dble(this%xDim) * dble(this%yDim) * dble(this%zDim)))
         enddo
+        call sum_values(uL2)
+        call max_values(uLinfty)
+        uL2 = dsqrt(uL2 / (dble(this%global_nx) * dble(this%yDim) * dble(this%zDim)))
+        if (.not. is_root) return
         write(*,'(A,F18.12)')' FIELDSTAT L2 u ', uL2(1)
         write(*,'(A,F18.12)')' FIELDSTAT L2 v ', uL2(2)
         write(*,'(A,F18.12)')' FIELDSTAT L2 w ', uL2(3)
@@ -1785,10 +2120,239 @@ module FluidDomain
         IMPLICIT NONE
         class(LBMBlock), intent(inout) :: this
         integer,intent(in):: fID
-        write(fID) this%xmin,this%ymin,this%zmin,this%dh
-        write(fID) this%xDim,this%yDim,this%zDim
-        write(fID) this%fIn
+        integer :: q
+        real(8), allocatable :: global(:,:,:)
+        if (is_root) then
+            write(fID) this%global_xmin,this%ymin,this%zmin,this%dh
+            write(fID) this%global_nx,this%yDim,this%zDim
+        endif
+        if (rank_count == 1) then
+            write(fID) this%fIn
+        else
+            if (is_root) then
+                allocate(global(this%zDim,this%yDim,this%global_nx))
+            else
+                allocate(global(0,0,0))
+            endif
+            do q = 0, lbmDim
+                call gather_checkpoint(this%fIn(:,:,:,q), global, this%global_nx)
+                if (is_root) write(fID) global
+            enddo
+        endif
     ENDSUBROUTINE write_continue_
+
+    subroutine write_continue_ext_(this, fID)
+        implicit none
+        class(LBMBlock), intent(inout) :: this
+        integer, intent(in) :: fID
+        integer :: has_ave, comp
+        real(8), allocatable :: global(:,:,:)
+        has_ave = merge(1, 0, allocated(this%uuu_ave))
+        if (is_root) then
+            write(fID) this%ID, has_ave
+        endif
+        if (rank_count == 1) then
+            write(fID) this%tau_all
+            if (has_ave == 1) write(fID) this%uuu_ave
+        else
+            if (is_root) then
+                allocate(global(this%zDim, this%yDim, this%global_nx))
+            else
+                allocate(global(0, 0, 0))
+            endif
+            call gather_checkpoint(this%tau_all, global, this%global_nx)
+            if (is_root) write(fID) global
+            if (has_ave == 1) then
+                do comp = 1, 9
+                    call gather_checkpoint(this%uuu_ave(:,:,:,comp), global, this%global_nx)
+                    if (is_root) write(fID) global
+                enddo
+            endif
+        endif
+    end subroutine write_continue_ext_
+
+    subroutine reconstruct_les_tau_blocks()
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+        implicit none
+        integer :: iblock, x, y, z, pass
+        real(8) :: uSqr, uxyz(0:lbmDim), fneq(0:lbmDim), csmag_const
+        real(8) :: Q11, Q12, Q13, Q22, Q23, Q33, Q, tau_t, rho
+        real(8) :: S11, S12, S13, S22, S23, S33, O12, O13, O23, ox, oy, oz
+        real(8) :: SO11, SO12, SO13, SO22, SO23, SO33, S, O, SO, OP, SdSd, tau__
+        real(8) :: a11, a12, a13, a21, a22, a23, a31, a32, a33
+        real(8) :: b11, b12, b13, b21, b22, b23, b31, b32, b33, aa, bb, invdh
+
+        do iblock = 1, m_nblocks
+            associate(b => LBMblks(iblock))
+                if (b%iCollidModel /= 11 .and. b%iCollidModel /= 14 .and. &
+                    b%iCollidModel /= 15 .and. b%iCollidModel /= 16) cycle
+                if (allocated(b%velocity_halo)) then
+                    b%send_planes(:,:,1:3) = b%uuu(:,:,b%xDim,1:3)
+                    call exchange_planes(b%send_planes(:,:,1:3), b%velocity_halo(:,:,1:3,1), 1)
+                    b%send_planes(:,:,1:3) = b%uuu(:,:,1,1:3)
+                    call exchange_planes(b%send_planes(:,:,1:3), b%velocity_halo(:,:,1:3,2), -1)
+                endif
+                if (b%params(1) > 0.d0) then
+                    csmag_const = 2.0d0 * b%params(1) * b%params(1) * dsqrt(2.d0) * 9.d0
+                else
+                    csmag_const = CsmagConst
+                endif
+                invdh = b%dh
+                if (b%iCollidModel == 11 .or. b%iCollidModel == 16) then
+                    !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fneq,rho,Q11,Q22,Q33,Q12,Q13,Q23,Q,tau_t)
+                    do x = 1, b%xDim
+                    do y = 1, b%yDim
+                    do z = 1, b%zDim
+                        rho = b%den(z,y,x)
+                        uSqr = sum(b%uuu(z,y,x,1:3) * b%uuu(z,y,x,1:3))
+                        uxyz(0:lbmDim) = b%uuu(z,y,x,1)*ee(0:lbmDim,1) + b%uuu(z,y,x,2)*ee(0:lbmDim,2) + b%uuu(z,y,x,3)*ee(0:lbmDim,3)
+                        fneq(0:lbmDim) = b%fIn(z,y,x,0:lbmDim) - wt(0:lbmDim)*rho*((1.0d0 - 1.5d0*uSqr) + uxyz(0:lbmDim)*(3.0d0 + 4.5d0*uxyz(0:lbmDim)))
+                        Q11 = fneq(1)+fneq(2)+fneq(7)+fneq(8)+fneq(9)+fneq(10)+fneq(11)+fneq(12)+fneq(13)+fneq(14)
+                        Q22 = fneq(3)+fneq(4)+fneq(7)+fneq(8)+fneq(9)+fneq(10)+fneq(15)+fneq(16)+fneq(17)+fneq(18)
+                        Q33 = fneq(5)+fneq(6)+fneq(11)+fneq(12)+fneq(13)+fneq(14)+fneq(15)+fneq(16)+fneq(17)+fneq(18)
+                        Q12 = fneq(7)-fneq(8)-fneq(9)+fneq(10)
+                        Q13 = fneq(11)-fneq(12)-fneq(13)+fneq(14)
+                        Q23 = fneq(15)-fneq(16)-fneq(17)+fneq(18)
+                        Q = Q11*Q11 + Q22*Q22 + Q33*Q33 + 2.d0*(Q12*Q12 + Q13*Q13 + Q23*Q23)
+                        tau_t = dsqrt(b%tau*b%tau + csmag_const*dsqrt(max(Q,0.d0))/max(rho,1.d-6))
+                        b%tau_all(z,y,x) = 0.5d0 * (b%tau + tau_t)
+                    enddo
+                    enddo
+                    enddo
+                    !$OMP END PARALLEL DO
+                elseif (b%iCollidModel == 14) then
+                    b%tau_all = b%tau
+                    do pass = 1, 2
+                        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,uSqr,uxyz,fneq,rho,Q11,Q22,Q33,Q12,Q13,Q23, &
+                        !$OMP tau__,S11,S22,S33,S12,S13,S23,S,ox,oy,oz,O12,O13,O23,O,SO11,SO22,SO33,SO12,SO13,SO23,SO,SdSd,OP)
+                        do x = 1, b%xDim
+                        do y = 1, b%yDim
+                        do z = 1, b%zDim
+                            rho = b%den(z,y,x)
+                            uSqr = sum(b%uuu(z,y,x,1:3) * b%uuu(z,y,x,1:3))
+                            uxyz(0:lbmDim) = b%uuu(z,y,x,1)*ee(0:lbmDim,1) + b%uuu(z,y,x,2)*ee(0:lbmDim,2) + b%uuu(z,y,x,3)*ee(0:lbmDim,3)
+                            fneq(0:lbmDim) = b%fIn(z,y,x,0:lbmDim) - wt(0:lbmDim)*rho*((1.0d0 - 1.5d0*uSqr) + uxyz(0:lbmDim)*(3.0d0 + 4.5d0*uxyz(0:lbmDim)))
+                            Q11 = fneq(1)+fneq(2)+fneq(7)+fneq(8)+fneq(9)+fneq(10)+fneq(11)+fneq(12)+fneq(13)+fneq(14)
+                            Q22 = fneq(3)+fneq(4)+fneq(7)+fneq(8)+fneq(9)+fneq(10)+fneq(15)+fneq(16)+fneq(17)+fneq(18)
+                            Q33 = fneq(5)+fneq(6)+fneq(11)+fneq(12)+fneq(13)+fneq(14)+fneq(15)+fneq(16)+fneq(17)+fneq(18)
+                            Q12 = fneq(7)-fneq(8)-fneq(9)+fneq(10)
+                            Q13 = fneq(11)-fneq(12)-fneq(13)+fneq(14)
+                            Q23 = fneq(15)-fneq(16)-fneq(17)+fneq(18)
+                            tau__ = b%tau_all(z,y,x)
+                            S11 = -1.5d0*invdh*Q11/(rho*tau__)
+                            S22 = -1.5d0*invdh*Q22/(rho*tau__)
+                            S33 = -1.5d0*invdh*Q33/(rho*tau__)
+                            S12 = -1.5d0*invdh*Q12/(rho*tau__)
+                            S13 = -1.5d0*invdh*Q13/(rho*tau__)
+                            S23 = -1.5d0*invdh*Q23/(rho*tau__)
+                            S = S11*S11 + S22*S22 + S33*S33 + 2.d0*(S12*S12 + S13*S13 + S23*S23)
+                            ox = y_diff(b,z,y,x,3,invdh)
+                            ox = 0.5d0*(ox - z_diff(b,z,y,x,2,invdh))
+                            oy = z_diff(b,z,y,x,1,invdh)
+                            oy = 0.5d0*(oy - x_diff(b,z,y,x,3,invdh))
+                            oz = x_diff(b,z,y,x,2,invdh)
+                            oz = 0.5d0*(oz - y_diff(b,z,y,x,1,invdh))
+                            O12 = -0.5d0*oz; O13 = 0.5d0*oy; O23 = -0.5d0*ox
+                            O = 2.0d0*(O12*O12 + O23*O23 + O13*O13)
+                            SO11 = -(S11*S11*O12*O12 + S11*S11*O13*O13 + S12*S12*O12*O12 + S12*S12*O13*O13 + S13*S13*O12*O12 + S13*S13*O13*O13)
+                            SO22 = -(S12*S12*O12*O12 + S12*S12*O23*O23 + S22*S22*O12*O12 + S22*S22*O23*O23 + S23*S23*O12*O12 + S23*S23*O23*O23)
+                            SO33 = -(S13*S13*O13*O13 + S13*S13*O23*O23 + S23*S23*O13*O13 + S23*S23*O23*O23 + S33*S33*O13*O13 + S33*S33*O23*O23)
+                            SO12 = -(S11*S12*O13*O23 + S12*S22*O13*O23 + S13*S23*O13*O23)
+                            SO13 =  (S11*S13*O12*O23 + S12*S23*O12*O23 + S13*S33*O12*O23)
+                            SO23 = -(S12*S13*O12*O13 + S22*S23*O12*O13 + S23*S33*O12*O13)
+                            SO = SO11 + SO22 + SO33 + 2.0d0*(SO12 + SO13 + SO23)
+                            SdSd = (S*S + O*O)/6.0d0 + 2.0d0*S*O/3.0d0 + 2.0d0*SO
+                            OP = SdSd**1.5d0/(S**2.5d0 + SdSd**1.25d0)
+                            if ((.not. ieee_is_finite(OP)) .or. (OP < 0.0d0)) OP = 0.0d0
+                            b%tau_all(z,y,x) = (flow%nu + CWALEConst*OP*b%dh*b%dh)/(b%dh*Cs2) + 0.5d0
+                        enddo
+                        enddo
+                        enddo
+                        !$OMP END PARALLEL DO
+                    enddo
+                elseif (b%iCollidModel == 15) then
+                    !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(x,y,z,a11,a12,a13,a21,a22,a23,a31,a32,a33, &
+                    !$OMP b11,b12,b13,b21,b22,b23,b31,b32,b33,aa,bb,OP)
+                    do x = 1, b%xDim
+                    do y = 1, b%yDim
+                    do z = 1, b%zDim
+                        a11 = 0.5d0*x_diff(b,z,y,x,1,invdh)
+                        a21 = 0.5d0*x_diff(b,z,y,x,2,invdh)
+                        a31 = 0.5d0*x_diff(b,z,y,x,3,invdh)
+                        a12 = 0.5d0*y_diff(b,z,y,x,1,invdh)
+                        a22 = 0.5d0*y_diff(b,z,y,x,2,invdh)
+                        a32 = 0.5d0*y_diff(b,z,y,x,3,invdh)
+                        a13 = 0.5d0*z_diff(b,z,y,x,1,invdh)
+                        a23 = 0.5d0*z_diff(b,z,y,x,2,invdh)
+                        a33 = 0.5d0*z_diff(b,z,y,x,3,invdh)
+                        b11 = a11*a11; b12 = a12*a12; b13 = a13*a13
+                        b21 = a21*a21; b22 = a22*a22; b23 = a23*a23
+                        b31 = a31*a31; b32 = a32*a32; b33 = a33*a33
+                        aa = b11+b12+b13+b21+b22+b23+b31+b32+b33
+                        bb = (b11+b12+b13)*(b21+b22+b23) - (a11*a21+a12*a22+a13*a23)**2 + &
+                             (b11+b12+b13)*(b31+b32+b33) - (a11*a31+a12*a32+a13*a33)**2 + &
+                             (b21+b22+b23)*(b31+b32+b33) - (a21*a31+a22*a32+a23*a33)**2
+                        OP = dsqrt(bb/aa)
+                        if (.not. ieee_is_finite(OP)) OP = 0.0d0
+                        b%tau_all(z,y,x) = (flow%nu + CvremConst*OP*b%dh*b%dh)/(b%dh*Cs2) + 0.5d0
+                    enddo
+                    enddo
+                    enddo
+                    !$OMP END PARALLEL DO
+                endif
+            end associate
+        enddo
+    contains
+        real(8) function x_diff(blk, z, y, x, c, idh)
+            type(LBMBlock), intent(in) :: blk
+            integer, intent(in) :: z, y, x, c
+            real(8), intent(in) :: idh
+            integer :: gx
+            real(8) :: left, right
+            gx = blk%first_x + x - 1
+            if (gx == 1) then
+                x_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z,y,x+1,c) - blk%uuu(z,y,x+2,c))*idh
+            elseif (gx == blk%global_nx) then
+                x_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z,y,x-1,c) - blk%uuu(z,y,x-2,c))*idh
+            else
+                if (x == 1) then
+                    left = blk%velocity_halo(z,y,c,1)
+                else
+                    left = blk%uuu(z,y,x-1,c)
+                endif
+                if (x == blk%xDim) then
+                    right = blk%velocity_halo(z,y,c,2)
+                else
+                    right = blk%uuu(z,y,x+1,c)
+                endif
+                x_diff = (right - left)*idh
+            endif
+        end function
+        real(8) function y_diff(blk, z, y, x, c, idh)
+            type(LBMBlock), intent(in) :: blk
+            integer, intent(in) :: z, y, x, c
+            real(8), intent(in) :: idh
+            if (y > 1 .and. y < blk%yDim) then
+                y_diff = (blk%uuu(z,y+1,x,c) - blk%uuu(z,y-1,x,c))*idh
+            elseif (y == 1) then
+                y_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z,y+1,x,c) - blk%uuu(z,y+2,x,c))*idh
+            else
+                y_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z,y-1,x,c) - blk%uuu(z,y-2,x,c))*idh
+            endif
+        end function
+        real(8) function z_diff(blk, z, y, x, c, idh)
+            type(LBMBlock), intent(in) :: blk
+            integer, intent(in) :: z, y, x, c
+            real(8), intent(in) :: idh
+            if (z > 1 .and. z < blk%zDim) then
+                z_diff = (blk%uuu(z+1,y,x,c) - blk%uuu(z-1,y,x,c))*idh
+            elseif (z == 1) then
+                z_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z+1,y,x,c) - blk%uuu(z+2,y,x,c))*idh
+            else
+                z_diff = (-3.0d0*blk%uuu(z,y,x,c) + 4.0d0*blk%uuu(z-1,y,x,c) - blk%uuu(z-2,y,x,c))*idh
+            endif
+        end function
+    end subroutine reconstruct_les_tau_blocks
 
     SUBROUTINE read_continue_(this,fID)
         IMPLICIT NONE
@@ -2065,4 +2629,75 @@ module FluidDomain
         integer, intent(in) :: boundary
         supports_boundary_stencil = any(boundary == [BCPeriodic, BCSymmetric, BCstationary_Wall, BCstationary_Wall_halfway])
     end function supports_boundary_stencil
+
+    subroutine write_fluid_probes(block, time)
+        integer, intent(in) :: block
+        real(8), intent(in) :: time
+        integer :: i, ix, iy, iz, x, j, k, corner(3), limits(3)
+        real(8) :: position(3), fraction(3), weight(3), result(3)
+        character(3) :: probe
+        associate(b => LBMblks(block))
+            limits = [b%global_nx, b%yDim, b%zDim]
+            do i = 1, flow%fluidProbingNum
+                position = (flow%fluidProbingCoords(i,:) - [b%global_xmin, b%ymin, b%zmin]) / b%dh
+                if (any(position < -eps) .or. any(position > real(limits - 1, 8) + eps)) then
+                    call parallel_abort('Fluid probe is outside the selected block')
+                endif
+                position = min(real(limits - 1, 8), max(0.0d0, position))
+                corner = min(floor(position) + 1, max(1, limits - 1))
+                fraction = position - real(corner - 1, 8)
+                result = 0.0d0
+                do ix = 0, min(1, limits(1) - 1)
+                    x = corner(1) + ix
+                    if (.not. b%owns_x(x)) cycle
+                    x = x - b%first_x + 1
+                    do iy = 0, min(1, limits(2) - 1)
+                        j = corner(2) + iy
+                        do iz = 0, min(1, limits(3) - 1)
+                            k = corner(3) + iz
+                            weight = merge(fraction, 1.0d0 - fraction, [ix, iy, iz] == 1)
+                            result = result + product(weight) * b%uuu(k, j, x, :)
+                        enddo
+                    enddo
+                enddo
+                call sum_values(result)
+                if (is_root) then
+                    write(probe, '(I3.3)') i
+                    open(111, file='./DatInfo/FluidProbes_'//probe//'.dat', position='append')
+                    write(111, '(4E20.10)') time / flow%Tref, result / flow%Uref
+                    close(111)
+                endif
+            enddo
+        end associate
+    end subroutine
+
+    subroutine write_fluid_flux(root, time)
+        integer, intent(in) :: root
+        real(8), intent(in) :: time
+        integer :: j, k, plane, x, indices(3)
+        real(8) :: flux(3), wy, wz, scale
+        flux = 0.0d0
+        associate(b => LBMblks(root))
+            indices = [1, (b%global_nx + 1) / 2, b%global_nx]
+            do plane = 1, 3
+                if (.not. b%owns_x(indices(plane))) cycle
+                x = indices(plane) - b%first_x + 1
+                do k = 1, b%zDim
+                    wz = 1.0d0
+                    if (k == 1 .or. k == b%zDim) wz = 0.5d0
+                    do j = 1, b%yDim
+                        wy = 1.0d0
+                        if (j == 1 .or. j == b%yDim) wy = 0.5d0
+                        flux(plane) = flux(plane) + b%uuu(k,j,x,1) * b%den(k,j,x) * b%dh * b%dh * wy * wz
+                    enddo
+                enddo
+            enddo
+            scale = flow%denIn * flow%Uref * (b%zmax - b%zmin) * (b%ymax - b%ymin)
+        end associate
+        call sum_values(flux)
+        if (.not. is_root) return
+        open(111, file='./DatInfo/FluidFlux.dat', position='append')
+        write(111, '(4E20.10)') time / flow%Tref, flux / scale
+        close(111)
+    end subroutine
 end module FluidDomain

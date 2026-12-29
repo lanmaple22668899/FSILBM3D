@@ -1,29 +1,54 @@
-CMP = intel# intel,gcc
+CMP ?= intel# intel,ifort,ifx,gcc,gfortran
 
 BUILD ?=
+MPI ?= 0
+MPIFC ?= mpifort
+
+SRCDIR = ./src
+MAGTENSE_DIR = $(SRCDIR)/magtense
+
+ifeq ($(MPI),1)
+TARGET = FSILBM3D_mpi
+else
+TARGET = FSILBM3D
+endif
+OBJDIR = build-$(CMP)-mpi$(MPI)$(if $(BUILD),-$(BUILD))
+MAGOBJDIR = $(OBJDIR)/magtense
+ABS_OBJDIR = $(abspath $(OBJDIR))
+ABS_MAGOBJDIR = $(abspath $(MAGOBJDIR))
 
 #######CMP settings###########
 ifeq ($(CMP),intel)
 FC = ifort
 FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays #-real-size 32 -double-size 64
-MAGTENSE_FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays -real-size 64 -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -module $(MAGTENSE_DIR) -I$(MAGTENSE_DIR)
-else ifeq ($(CMP),gcc)
+MAGTENSE_FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays -real-size 64 -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -module $(ABS_MAGOBJDIR) -I$(ABS_MAGOBJDIR)
+else ifeq ($(CMP),ifort)
+FC = ifort
+FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays
+MAGTENSE_FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays -real-size 64 -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -module $(ABS_MAGOBJDIR) -I$(ABS_MAGOBJDIR)
+else ifeq ($(CMP),ifx)
+FC = ifx
+FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays
+MAGTENSE_FFLAGS = -diag-disable=10448 -fpp -O3 -free -qopenmp -heap-arrays -real-size 64 -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -module $(ABS_MAGOBJDIR) -I$(ABS_MAGOBJDIR)
+else ifeq ($(filter $(CMP),gcc gfortran),$(CMP))
 FC = gfortran
-FFLAGS = -O3
+FFLAGS = -cpp -O3
 MAGTENSE_FFLAGS = -O3
 ifeq ($(BUILD),debug)
 FFLAGS = -cpp -g -O0
-FFLAGS += -ffpe-trap=invalid,zero -fbacktrace -Wall -Wextra -pedantic -Warray-bounds -fbacktrace  -fbounds-check
+FFLAGS += -ffpe-trap=invalid,zero -fbacktrace -Wall -Wextra -pedantic -Warray-bounds -fbounds-check
 MAGTENSE_FFLAGS = -g -O0 -fbacktrace -ffpe-trap=invalid,zero
 endif
 FFLAGS += -Wconversion -Wconversion-extra -ffree-form -ffree-line-length-none -fopenmp -fimplicit-none -finit-real=zero -std=f2008 #-fdefault-real-4 -fdefault-double-8
-MAGTENSE_FFLAGS += -cpp -fdefault-real-8 -ffree-form -ffree-line-length-512 -fopenmp -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -J$(MAGTENSE_DIR) -I$(MAGTENSE_DIR)
+MAGTENSE_FFLAGS += -cpp -fdefault-real-8 -ffree-form -ffree-line-length-512 -fopenmp -DUSE_MATLAB=0 -DUSE_CVODE=0 -DUSE_CUDA=0 -DUSE_MICROMAG=0 -DUSE_FMM3D=0 -J$(ABS_MAGOBJDIR) -I$(ABS_MAGOBJDIR)
 endif
 CC = cc
 CPP = c++
 
-SRCDIR = ./src
-MAGTENSE_DIR = $(SRCDIR)/magtense
+ifeq ($(MPI),1)
+FC = $(MPIFC)
+FFLAGS += -DFSILBM3D_MPI
+endif
 
 MAGTENSE_SRC = \
 	$(MAGTENSE_DIR)/omp_mod.f90 \
@@ -47,42 +72,36 @@ MAGTENSE_SRC = \
 	$(MAGTENSE_DIR)/spline.f90 \
 	$(MAGTENSE_DIR)/DemagFieldGetSolution.f90 \
 	$(MAGTENSE_DIR)/IterateMagnetSolution.f90
-MAGTENSE_OBJ = $(MAGTENSE_SRC:%.f90=%.o)
+MAGTENSE_OBJ = $(patsubst $(MAGTENSE_DIR)/%.f90,$(MAGOBJDIR)/%.o,$(MAGTENSE_SRC))
 
 ### List of files for the main code
-OBJDECOMP = $(SRCDECOMP:%.f90=%.o)
-SRC = $(SRCDIR)/ConstParams.f90 $(SRCDIR)/FlowCondition.f90 $(SRCDIR)/VFIFEBeam.f90 $(SRCDIR)/MagTenseCoupler.f90 $(SRCDIR)/SolidSolver.f90 $(SRCDIR)/Solidbody.f90 $(SRCDIR)/FluidDomain.f90 $(SRCDIR)/LBMBlockComm.f90 $(SRCDIR)/Util.f90 $(SRCDIR)/main.f90
-CSRC = $(SRCDIR)/forkthread.c
-CPPSRC = $(SRCDIR)/velocitymap.cpp
-OBJ = $(SRC:%.f90=%.o)
-COREOBJ = $(filter-out $(SRCDIR)/main.o,$(OBJ))
-SOLIDOBJ = $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/MagTenseCoupler.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/solid_driver.o
-COBJ = $(CSRC:%.c=%.o)
-CPPOBJ = $(CPPSRC:%.cpp=%.o)
+OBJ = $(addprefix $(OBJDIR)/,ConstParams.o ParallelDomain.o FlowCondition.o VFIFEBeam.o MagTenseCoupler.o SolidSolver.o Solidbody.o FluidDomain.o LBMBlockComm.o Util.o main.o forkthread.o)
+COREOBJ = $(filter-out $(OBJDIR)/main.o,$(OBJ))
+SOLIDOBJ = $(addprefix $(OBJDIR)/,VFIFEBeam.o MagTenseCoupler.o SolidSolver.o solid_driver.o)
 
 #######OPTIONS settings###########
-OPT := -I$(SRCDIR) -I$(MAGTENSE_DIR) $(FFLAGS)
+OPT := -I$(ABS_OBJDIR) -I$(ABS_MAGOBJDIR) $(FFLAGS)
 LINKOPT := $(FFLAGS)
 
 
 #-----------------------------------------------------------------------
 # Normally no need to change anything below
 
-all: FSILBM3D
+.PHONY: all solid test-vfife test-mpi clean FORCE
+all: $(TARGET)
 
-.PHONY: solid test-vfife
 solid: solid_driver
 
 solid_driver: $(MAGTENSE_OBJ) $(SOLIDOBJ)
 	$(FC) -o $@ $(LINKOPT) $(SOLIDOBJ) $(MAGTENSE_OBJ)
 
-test-vfife: $(MAGTENSE_OBJ) $(COREOBJ) $(COBJ)
+test-vfife: $(MAGTENSE_OBJ) $(COREOBJ)
 	mkdir -p build-tests
-	$(FC) $(FFLAGS) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(SRCDIR)/VFIFEBeam.o
-	$(FC) $(FFLAGS) $(OPT) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(MAGTENSE_OBJ) $(COBJ)
-	$(FC) $(FFLAGS) $(OPT) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ) $(MAGTENSE_OBJ) $(COBJ)
-	$(FC) $(FFLAGS) $(OPT) -o build-tests/test_magnetic_sensor tests/test_magnetic_sensor.f90 $(COREOBJ) $(MAGTENSE_OBJ) $(COBJ)
-	$(FC) $(FFLAGS) $(OPT) -o build-tests/test_magtense_coupler tests/test_magtense_coupler.f90 $(COREOBJ) $(MAGTENSE_OBJ) $(COBJ)
+	$(FC) $(OPT) -o build-tests/test_vfife_beam tests/test_vfife_beam.f90 $(OBJDIR)/VFIFEBeam.o
+	$(FC) $(OPT) -o build-tests/test_cylinder_ibm tests/test_cylinder_ibm.f90 $(COREOBJ) $(MAGTENSE_OBJ)
+	$(FC) $(OPT) -o build-tests/test_magnetic_fixes tests/test_magnetic_fixes.f90 $(COREOBJ) $(MAGTENSE_OBJ)
+	$(FC) $(OPT) -o build-tests/test_magnetic_sensor tests/test_magnetic_sensor.f90 $(COREOBJ) $(MAGTENSE_OBJ)
+	$(FC) $(OPT) -o build-tests/test_magtense_coupler tests/test_magtense_coupler.f90 $(COREOBJ) $(MAGTENSE_OBJ)
 	./build-tests/test_vfife_beam
 	cd examples/circular_vfife && OMP_NUM_THREADS=2 ../../build-tests/test_cylinder_ibm
 	./build-tests/test_magnetic_fixes array
@@ -112,52 +131,57 @@ test-vfife: $(MAGTENSE_OBJ) $(COREOBJ) $(COBJ)
 		! ../test_magtense_coupler bad_mode && \
 		! ../test_magtense_coupler bad_mur
 
-FSILBM3D : $(MAGTENSE_OBJ) $(OBJ) $(COBJ) #$(CPPOBJ)
-	$(FC) -o $@ $(LINKOPT) $(OBJDECOMP) $(OBJ) $(MAGTENSE_OBJ) $(COBJ)
-#$(CPPOBJ)  -lstdc++
+test-mpi:
+	$(MAKE) CMP=gfortran MPI=0 all
+	$(MAKE) CMP=gfortran MPI=1 all
+	mkdir -p build-tests
+	bash tests/test_mpi_cilia.sh
 
-$(MAGTENSE_DIR)/omp_lock_mod.o: $(MAGTENSE_DIR)/omp_mod.o
-$(MAGTENSE_DIR)/omp_timer_mod.o: $(MAGTENSE_DIR)/omp_mod.o
-$(MAGTENSE_DIR)/timer_mod.o: $(MAGTENSE_DIR)/omp_mod.o $(MAGTENSE_DIR)/omp_lock_mod.o $(MAGTENSE_DIR)/omp_timer_mod.o
-$(MAGTENSE_DIR)/trace_mod.o: $(MAGTENSE_DIR)/omp_mod.o $(MAGTENSE_DIR)/omp_lock_mod.o $(MAGTENSE_DIR)/omp_timer_mod.o $(MAGTENSE_DIR)/timer_mod.o
-$(MAGTENSE_DIR)/quadpack.o: $(MAGTENSE_DIR)/IntegrationDataTypes.o
-$(MAGTENSE_DIR)/TileCylPieceTensor.o: $(MAGTENSE_DIR)/quadpack.o $(MAGTENSE_DIR)/TileTensorHelperFunctions.o $(MAGTENSE_DIR)/SpecialFunctions.o
-$(MAGTENSE_DIR)/TileTensorHelperFunctions.o: $(MAGTENSE_DIR)/quadpack.o
-$(MAGTENSE_DIR)/TilePlanarCoilTensor.o: $(MAGTENSE_DIR)/quadpack.o $(MAGTENSE_DIR)/SpecialFunctions.o $(MAGTENSE_DIR)/TileTensorHelperFunctions.o
-$(MAGTENSE_DIR)/TileTriangle.o: $(MAGTENSE_DIR)/SpecialFunctions.o
-$(MAGTENSE_DIR)/TileNComponents.o: $(MAGTENSE_DIR)/TileTensorHelperFunctions.o $(MAGTENSE_DIR)/TileCylPieceTensor.o $(MAGTENSE_DIR)/TileRectangularPrismTensor.o $(MAGTENSE_DIR)/TileRectangularPrismAvgTensor.o $(MAGTENSE_DIR)/TileCircPieceTensor.o $(MAGTENSE_DIR)/TilePlanarCoilTensor.o $(MAGTENSE_DIR)/TileTriangle.o
-$(MAGTENSE_DIR)/DemagFieldGetSolution.o: $(MAGTENSE_DIR)/TileNComponents.o $(MAGTENSE_DIR)/trace_mod.o
-$(MAGTENSE_DIR)/IterateMagnetSolution.o: $(MAGTENSE_DIR)/DemagFieldGetSolution.o $(MAGTENSE_DIR)/MagParameters.o $(MAGTENSE_DIR)/spline.o $(MAGTENSE_DIR)/IOgeneral.o
-$(MAGTENSE_DIR)/TileCircPieceTensor.o: $(MAGTENSE_DIR)/quadpack.o $(MAGTENSE_DIR)/TileTensorHelperFunctions.o $(MAGTENSE_DIR)/SpecialFunctions.o
+$(TARGET): $(MAGTENSE_OBJ) $(OBJ) FORCE
+	$(FC) -o $@ $(LINKOPT) $(OBJ) $(MAGTENSE_OBJ)
 
-$(MAGTENSE_OBJ): $(MAGTENSE_DIR)/%.o : $(MAGTENSE_DIR)/%.f90
+$(OBJDIR):
+	mkdir -p $@
+
+$(MAGOBJDIR):
+	mkdir -p $@
+
+$(MAGOBJDIR)/omp_lock_mod.o: $(MAGOBJDIR)/omp_mod.o
+$(MAGOBJDIR)/omp_timer_mod.o: $(MAGOBJDIR)/omp_mod.o
+$(MAGOBJDIR)/timer_mod.o: $(MAGOBJDIR)/omp_mod.o $(MAGOBJDIR)/omp_lock_mod.o $(MAGOBJDIR)/omp_timer_mod.o
+$(MAGOBJDIR)/trace_mod.o: $(MAGOBJDIR)/omp_mod.o $(MAGOBJDIR)/omp_lock_mod.o $(MAGOBJDIR)/omp_timer_mod.o $(MAGOBJDIR)/timer_mod.o
+$(MAGOBJDIR)/quadpack.o: $(MAGOBJDIR)/IntegrationDataTypes.o
+$(MAGOBJDIR)/TileCylPieceTensor.o: $(MAGOBJDIR)/quadpack.o $(MAGOBJDIR)/TileTensorHelperFunctions.o $(MAGOBJDIR)/SpecialFunctions.o
+$(MAGOBJDIR)/TileTensorHelperFunctions.o: $(MAGOBJDIR)/quadpack.o
+$(MAGOBJDIR)/TilePlanarCoilTensor.o: $(MAGOBJDIR)/quadpack.o $(MAGOBJDIR)/SpecialFunctions.o $(MAGOBJDIR)/TileTensorHelperFunctions.o
+$(MAGOBJDIR)/TileTriangle.o: $(MAGOBJDIR)/SpecialFunctions.o
+$(MAGOBJDIR)/TileNComponents.o: $(MAGOBJDIR)/TileTensorHelperFunctions.o $(MAGOBJDIR)/TileCylPieceTensor.o $(MAGOBJDIR)/TileRectangularPrismTensor.o $(MAGOBJDIR)/TileRectangularPrismAvgTensor.o $(MAGOBJDIR)/TileCircPieceTensor.o $(MAGOBJDIR)/TilePlanarCoilTensor.o $(MAGOBJDIR)/TileTriangle.o
+$(MAGOBJDIR)/DemagFieldGetSolution.o: $(MAGOBJDIR)/TileNComponents.o $(MAGOBJDIR)/trace_mod.o
+$(MAGOBJDIR)/IterateMagnetSolution.o: $(MAGOBJDIR)/DemagFieldGetSolution.o $(MAGOBJDIR)/MagParameters.o $(MAGOBJDIR)/spline.o $(MAGOBJDIR)/IOgeneral.o
+$(MAGOBJDIR)/TileCircPieceTensor.o: $(MAGOBJDIR)/quadpack.o $(MAGOBJDIR)/TileTensorHelperFunctions.o $(MAGOBJDIR)/SpecialFunctions.o
+
+$(MAGTENSE_OBJ): $(MAGOBJDIR)/%.o : $(MAGTENSE_DIR)/%.f90 | $(MAGOBJDIR)
 	$(FC) $(MAGTENSE_FFLAGS) -c $< -o $@
 
-$(SRCDIR)/FlowCondition.o: $(SRCDIR)/ConstParams.o
-$(SRCDIR)/MagTenseCoupler.o: $(SRCDIR)/VFIFEBeam.o $(MAGTENSE_OBJ)
-$(SRCDIR)/SolidSolver.o: $(SRCDIR)/VFIFEBeam.o
-$(SRCDIR)/Solidbody.o: $(SRCDIR)/ConstParams.o $(SRCDIR)/SolidSolver.o $(SRCDIR)/FlowCondition.o $(SRCDIR)/MagTenseCoupler.o
-$(SRCDIR)/FluidDomain.o: $(SRCDIR)/Solidbody.o
-$(SRCDIR)/LBMBlockComm.o: $(SRCDIR)/FluidDomain.o
-$(SRCDIR)/Util.o: $(SRCDIR)/LBMBlockComm.o
-$(SRCDIR)/main.o: $(SRCDIR)/Util.o
-$(SRCDIR)/solid_driver.o: $(SRCDIR)/solid_driver.f90 $(SRCDIR)/VFIFEBeam.o $(SRCDIR)/MagTenseCoupler.o $(SRCDIR)/SolidSolver.o
-	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR)/FlowCondition.o: $(OBJDIR)/ConstParams.o
+$(OBJDIR)/MagTenseCoupler.o: $(OBJDIR)/VFIFEBeam.o $(MAGTENSE_OBJ)
+$(OBJDIR)/SolidSolver.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/VFIFEBeam.o
+$(OBJDIR)/Solidbody.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/SolidSolver.o $(OBJDIR)/FlowCondition.o $(OBJDIR)/ParallelDomain.o $(OBJDIR)/VFIFEBeam.o $(OBJDIR)/MagTenseCoupler.o
+$(OBJDIR)/FluidDomain.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/Solidbody.o $(OBJDIR)/FlowCondition.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/LBMBlockComm.o: $(OBJDIR)/ConstParams.o $(OBJDIR)/FluidDomain.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/Util.o: $(OBJDIR)/LBMBlockComm.o
+$(OBJDIR)/main.o: $(OBJDIR)/Util.o $(OBJDIR)/LBMBlockComm.o $(OBJDIR)/ParallelDomain.o
+$(OBJDIR)/solid_driver.o: $(SRCDIR)/solid_driver.f90 $(OBJDIR)/VFIFEBeam.o $(OBJDIR)/MagTenseCoupler.o $(OBJDIR)/SolidSolver.o | $(OBJDIR)
+	cd $(OBJDIR) && $(FC) $(FFLAGS) -I$(ABS_MAGOBJDIR) $(INC) -c ../$< -o $(notdir $@)
 
-$(OBJ):$(SRCDIR)%.o : $(SRCDIR)%.f90
-	$(FC) $(FFLAGS) $(OPT) $(INC) -c $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR)/%.o: $(SRCDIR)/%.f90 | $(OBJDIR)
+	cd $(OBJDIR) && $(FC) $(FFLAGS) -I$(ABS_MAGOBJDIR) $(INC) -c ../$< -o $(notdir $@)
 
-$(COBJ):$(SRCDIR)%.o : $(SRCDIR)%.c
-	$(CC)  -c -O3 $<
-	mv $(@F) ${SRCDIR}
-
-$(CPPOBJ):$(SRCDIR)%.o : $(SRCDIR)%.cpp
-	$(CPP)  -c -O3 $<
-	mv $(@F) ${SRCDIR}
+$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
+	$(CC) -c -O3 $< -o $@
 
 clean:
+	rm -rf $(OBJDIR) build-tests
 	rm -f $(SRCDIR)/*.o $(SRCDIR)/*.mod $(SRCDIR)/*.smod
 	rm -f $(MAGTENSE_DIR)/*.o $(MAGTENSE_DIR)/*.mod $(MAGTENSE_DIR)/*.smod
-	rm -f *.o *.mod *.smod FSILBM3D solid_driver solid_driver.exe
+	rm -f *.o *.mod *.smod FSILBM3D FSILBM3D_mpi solid_driver solid_driver.exe

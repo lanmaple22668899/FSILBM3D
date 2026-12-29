@@ -8,8 +8,11 @@ module SolidBody
     use MagTenseCoupler, only: MagTenseConfig, build_rod_magtense_tiles, solve_magtense_system, &
                                evaluate_magtense_sensor_from_tiles, evaluate_rod_magtense_sensor, &
                                evaluate_inter_cilia_loads
+    use ParallelDomain, only: is_root, rank_id, rank_count, slab_bounds, parallel_barrier, parallel_abort, &
+                              sum_matrix, max_values
     implicit none
     private
+    character(len=16), parameter :: MagTenseExtSignature = 'MAGTENSE-EXT-V1 '
     ! Immersed boundary method parameters
     public :: m_nFish,m_nGroup
     integer:: m_nFish,m_nGroup,m_ntolLBM
@@ -44,6 +47,7 @@ module SolidBody
     ! Pbeta     coefficient in penalty force calculation
     public :: VBodies,read_solid_files,allocate_solid_memory,Initialise_solid_bodies,Write_solid_v_bodies,FSInteraction_force, &
               SyncSubstepImpedanceForce,Calculate_Solid_params,Solver,Write_solid_cont,Read_solid_cont,write_solid_field, &
+              Write_magtense_cont_ext,Read_magtense_cont_ext, &
               Write_solid_Check, write_solid_Information,calculate_reference_params,set_solidbody_parameters, &
               write_magnetic_sensor_titles, write_magnetic_sensors, write_magnetic_dipoles
     type :: VirtualBody
@@ -60,6 +64,7 @@ module SolidBody
         ! 0 rod with line markers
         ! 2 circular surface surrounding a centreline
         integer :: ring_points = DefaultRingPoints, cap_bands = DefaultCapBands
+        integer :: ix_min = 1, ix_max = huge(1)
         real(8) :: radius
         integer :: v_move = 0 ! 0 stationary 1 moving
         integer :: count_Interp = 0
@@ -105,6 +110,12 @@ module SolidBody
         procedure :: vtor_f => vtor_
     end type VirtualBody
     type(VirtualBody), allocatable :: VBodies(:)
+
+    type :: MagTenseRodWork
+        type(MagTile), allocatable :: tiles(:)
+        integer, allocatable :: elem_map(:)
+        real(8), allocatable :: centers(:,:), radii(:)
+    end type MagTenseRodWork
 
     contains
 
@@ -710,12 +721,12 @@ module SolidBody
         if(flow%LrefType==0) then
             if(m_nFish.eq.0) then
                 flow%Lref = 1.d0
-                write(*,*) 'LrefType and nFish is 0, Lref is adjusted to 1'
+                if (is_root) write(*,*) 'LrefType and nFish is 0, Lref is adjusted to 1'
             else
                 flow%Lref = flow%Lchod
             endif
         else
-            write(*,*) 'Use input reference length'
+            if (is_root) write(*,*) 'Use input reference length'
         endif
         ! reference velocity
         if(flow%UrefType==0) then
@@ -747,7 +758,7 @@ module SolidBody
             enddo
             flow%Uref = MAXVAL(nUref(1:m_nFish))
         else
-            write(*,*) 'Use input reference velocity'
+            if (is_root) write(*,*) 'Use input reference velocity'
         endif
         ! reference time
         if(flow%TrefType==0) then
@@ -757,7 +768,7 @@ module SolidBody
                 error stop 'TrefType=1 requires positive body or magnetic field frequency'
             flow%Tref = 1.d0 / max(maxval(VBodies(:)%rbm%Freq), maxval(VBodies(:)%rbm%mag_freq))
         else
-            write(*,*) 'Use input reference time'
+            if (is_root) write(*,*) 'Use input reference time'
         endif
         ! reference acceleration, force, energy, power
         flow%Aref = flow%Uref/flow%Tref
@@ -775,7 +786,7 @@ module SolidBody
         real(8),intent(in) :: Lref
         real(8) :: nAsfac(m_nFish),nLchod(m_nFish)
         integer :: iFish,maxN
-        write(*,'(A)') '========================================================='
+        if (is_root) write(*,'(A)') '========================================================='
         do iFish = 1,m_nFish
             if (sum(abs(VBodies(iFish)%rbm%initXYZVel(1:3))) .gt. 1e-5 .or. &
                 sum(abs(VBodies(iFish)%rbm%XYZAmpl(1:3)))    .gt. 1e-5 .or. &
@@ -790,9 +801,9 @@ module SolidBody
                 VBodies(iFish)%radius = 0.5d0*VBodies(iFish)%rbm%tcR*Lref
                 nAsfac(iFish) = 2.d0*VBodies(iFish)%radius*nLchod(iFish)
             endif
-            write(*,*)'read FEMeshFile ',iFish,'end,',' isMoving: ',VBodies(iFish)%v_move
+            if (is_root) write(*,*)'read FEMeshFile ',iFish,'end,',' isMoving: ',VBodies(iFish)%v_move
         enddo
-        write(*,'(A)') '========================================================='
+        if (is_root) write(*,'(A)') '========================================================='
         if (m_nFish .gt. 0) then
             !Use the object with the largest area as the reference object
             maxN  = maxloc(nAsfac, dim=1)
@@ -969,6 +980,194 @@ module SolidBody
             m_magTenseTilesValid = .false.
         endif
     end subroutine
+
+    subroutine Write_magtense_cont_ext(fid)
+        implicit none
+        integer, intent(in) :: fid
+        integer :: iFish, n_rods, n_tiles_saved, t, nnd
+        integer :: i_needs, i_valid, i_act, i_has_mom, i_has_mut, i_has_grad
+
+        if (.not. m_magTense%active) return
+        n_rods = 0
+        do iFish = 1, m_nFish
+            if (VBodies(iFish)%rbm%circular_section) n_rods = n_rods + 1
+        enddo
+        if (m_magTenseTilesValid .and. allocated(m_magTenseTiles)) then
+            n_tiles_saved = m_magTenseNumTiles
+        else
+            n_tiles_saved = 0
+        endif
+        i_needs = merge(1, 0, m_magTenseNeedsUpdate)
+        i_valid = merge(1, 0, n_tiles_saved > 0)
+        write(fid) MagTenseExtSignature, m_magTenseStepCount, i_needs, i_valid, n_rods, n_tiles_saved
+        if (n_tiles_saved > 0) then
+            do t = 1, n_tiles_saved
+                write(fid) m_magTenseTiles(t)%M(1:3)
+            enddo
+        endif
+        do iFish = 1, m_nFish
+            if (.not. VBodies(iFish)%rbm%circular_section) cycle
+            nnd = VBodies(iFish)%rbm%nND
+            i_act = merge(1, 0, VBodies(iFish)%rbm%mag%active)
+            i_has_mom = merge(1, 0, allocated(VBodies(iFish)%rbm%mag%moment_local))
+            i_has_mut = merge(1, 0, VBodies(iFish)%rbm%mag%has_mutual .and. &
+                                    allocated(VBodies(iFish)%rbm%mag%mutual_moment_local) .and. &
+                                    allocated(VBodies(iFish)%rbm%mag%b_mutual))
+            i_has_grad = merge(1, 0, i_has_mut == 1 .and. VBodies(iFish)%rbm%mag%has_mutual_grad .and. &
+                                     allocated(VBodies(iFish)%rbm%mag%grad_b_mutual))
+            write(fid) iFish, nnd, i_act, i_has_mom, i_has_mut, i_has_grad
+            if (i_has_mom == 1) write(fid) VBodies(iFish)%rbm%mag%moment_local(1:nnd, 1:3)
+            if (i_has_mut == 1) then
+                write(fid) VBodies(iFish)%rbm%mag%mutual_moment_local(1:nnd, 1:3)
+                write(fid) VBodies(iFish)%rbm%mag%b_mutual(1:nnd, 1:3)
+                if (i_has_grad == 1) write(fid) VBodies(iFish)%rbm%mag%grad_b_mutual(1:3, 1:3, 1:nnd)
+            endif
+        enddo
+    end subroutine Write_magtense_cont_ext
+
+    subroutine Read_magtense_cont_ext(fid, pos_start, file_size)
+        implicit none
+        integer, intent(in) :: fid
+        integer(8), intent(in) :: pos_start, file_size
+        character(len=16) :: sig
+        integer :: hdr_len, rod_hdr_len, status, step_cnt, i_needs, i_valid, n_rods_s, n_tiles_s
+        integer :: t, r, iFish, nnd, saved_rod, nnd_s, i_act, i_has_mom, i_has_mut, i_has_grad
+        integer :: n_rods, n_total, n_seg, storage
+        integer(8) :: cur_pos, arr_bytes
+        real(8) :: m_rem
+        real(8), allocatable :: saved_m(:,:)
+        type(MagTile), allocatable :: tmp_tiles(:)
+        integer, allocatable :: tmp_emap(:)
+
+        if (.not. m_magTense%active) return
+        inquire(iolength=hdr_len) MagTenseExtSignature, step_cnt, i_needs, i_valid, n_rods_s, n_tiles_s
+        if (pos_start <= 0_8 .or. pos_start - 1_8 + int(hdr_len, 8) > file_size) return
+        read(fid, pos=pos_start, iostat=status) sig, step_cnt, i_needs, i_valid, n_rods_s, n_tiles_s
+        if (status /= 0 .or. sig /= MagTenseExtSignature) return
+
+        inquire(iolength=storage) 0.0d0
+        inquire(unit=fid, pos=cur_pos)
+        m_magTenseStepCount = step_cnt
+        m_magTenseNeedsUpdate = (i_needs == 1)
+
+        if (i_valid == 1 .and. n_tiles_s > 0) then
+            arr_bytes = 3_8 * int(n_tiles_s, 8) * int(storage, 8)
+            if (cur_pos - 1_8 + arr_bytes > file_size) call parallel_abort('Incomplete MAGTENSE-EXT-V1 tile magnetizations')
+            allocate(saved_m(3, n_tiles_s))
+            do t = 1, n_tiles_s
+                read(fid, iostat=status) saved_m(1:3, t)
+                if (status /= 0) call parallel_abort('Cannot read MAGTENSE-EXT-V1 tile magnetization')
+            enddo
+            inquire(unit=fid, pos=cur_pos)
+        endif
+
+        ! Rebuild tile geometry from restored rod state and restore saved M(1:3)
+        n_rods = 0
+        do iFish = 1, m_nFish
+            if (VBodies(iFish)%rbm%circular_section) n_rods = n_rods + 1
+        enddo
+        if (n_rods /= n_rods_s) call parallel_abort('MAGTENSE-EXT-V1 circular rod count mismatch')
+
+        if (i_valid == 1 .and. n_tiles_s > 0 .and. n_rods > 0) then
+            if (allocated(m_magTenseRodIds)) deallocate(m_magTenseRodIds, m_magTenseStart, m_magTenseEnd)
+            if (allocated(m_magTenseTiles)) deallocate(m_magTenseTiles)
+            allocate(m_magTenseRodIds(n_rods), m_magTenseStart(n_rods), m_magTenseEnd(n_rods))
+            allocate(m_magTenseTiles(n_tiles_s))
+            m_rem = merge(1.d0, 0.d0, m_magTense%magnet_type == magnetTypeHard)
+            n_total = 0
+            r = 0
+            do iFish = 1, m_nFish
+                if (.not. VBodies(iFish)%rbm%circular_section) cycle
+                r = r + 1
+                m_magTenseRodIds(r) = iFish
+                call build_rod_magtense_tiles(VBodies(iFish)%rbm%vfife, VBodies(iFish)%rbm%xyzful, &
+                    VBodies(iFish)%rbm%triad_nn, m_Lref, m_magTense%n_tiles, m_magTense%tile_type, &
+                    m_magTense%magnet_type, m_magTense%mu_r_ea, m_magTense%mu_r_oa, m_rem, &
+                    m_magTense%mag_dir, tmp_tiles, tmp_emap)
+                n_seg = size(tmp_tiles)
+                if (n_total + n_seg > n_tiles_s) then
+                    call parallel_abort('MAGTENSE-EXT-V1 tile count mismatch during restart')
+                endif
+                m_magTenseStart(r) = n_total + 1
+                m_magTenseEnd(r) = n_total + n_seg
+                m_magTenseTiles(n_total + 1 : n_total + n_seg) = tmp_tiles
+                n_total = n_total + n_seg
+                deallocate(tmp_tiles, tmp_emap)
+            enddo
+            if (n_total /= n_tiles_s) call parallel_abort('MAGTENSE-EXT-V1 total tile count mismatch')
+            do t = 1, n_tiles_s
+                m_magTenseTiles(t)%M(1:3) = saved_m(1:3, t)
+            enddo
+            m_magTenseNumRods = n_rods
+            m_magTenseNumTiles = n_tiles_s
+            m_magTenseTilesValid = .true.
+            deallocate(saved_m)
+        else
+            m_magTenseTilesValid = .false.
+        endif
+
+        inquire(iolength=rod_hdr_len) saved_rod, nnd_s, i_act, i_has_mom, i_has_mut, i_has_grad
+        do iFish = 1, m_nFish
+            if (.not. VBodies(iFish)%rbm%circular_section) cycle
+            nnd = VBodies(iFish)%rbm%nND
+            if (cur_pos - 1_8 + int(rod_hdr_len, 8) > file_size) call parallel_abort('Incomplete MAGTENSE-EXT-V1 rod header')
+            read(fid, pos=cur_pos, iostat=status) saved_rod, nnd_s, i_act, i_has_mom, i_has_mut, i_has_grad
+            if (status /= 0 .or. saved_rod /= iFish .or. nnd_s /= nnd) then
+                call parallel_abort('MAGTENSE-EXT-V1 rod header mismatch')
+            endif
+            inquire(unit=fid, pos=cur_pos)
+            VBodies(iFish)%rbm%mag%active = (i_act == 1)
+            if (i_has_mom == 1) then
+                arr_bytes = 3_8 * int(nnd, 8) * int(storage, 8)
+                if (cur_pos - 1_8 + arr_bytes > file_size) call parallel_abort('Incomplete MAGTENSE-EXT-V1 moment_local')
+                if (allocated(VBodies(iFish)%rbm%mag%moment_local)) then
+                    if (size(VBodies(iFish)%rbm%mag%moment_local, 1) /= nnd) deallocate(VBodies(iFish)%rbm%mag%moment_local)
+                endif
+                if (.not. allocated(VBodies(iFish)%rbm%mag%moment_local)) allocate(VBodies(iFish)%rbm%mag%moment_local(nnd, 3))
+                read(fid, pos=cur_pos, iostat=status) VBodies(iFish)%rbm%mag%moment_local(1:nnd, 1:3)
+                if (status /= 0) call parallel_abort('Cannot read MAGTENSE-EXT-V1 moment_local')
+                inquire(unit=fid, pos=cur_pos)
+            endif
+            if (i_has_mut == 1) then
+                arr_bytes = 6_8 * int(nnd, 8) * int(storage, 8)
+                if (cur_pos - 1_8 + arr_bytes > file_size) call parallel_abort('Incomplete MAGTENSE-EXT-V1 mutual fields')
+                if (allocated(VBodies(iFish)%rbm%mag%mutual_moment_local)) then
+                    if (size(VBodies(iFish)%rbm%mag%mutual_moment_local, 1) /= nnd) &
+                        deallocate(VBodies(iFish)%rbm%mag%mutual_moment_local)
+                endif
+                if (allocated(VBodies(iFish)%rbm%mag%b_mutual)) then
+                    if (size(VBodies(iFish)%rbm%mag%b_mutual, 1) /= nnd) deallocate(VBodies(iFish)%rbm%mag%b_mutual)
+                endif
+                if (.not. allocated(VBodies(iFish)%rbm%mag%mutual_moment_local)) &
+                    allocate(VBodies(iFish)%rbm%mag%mutual_moment_local(nnd, 3))
+                if (.not. allocated(VBodies(iFish)%rbm%mag%b_mutual)) allocate(VBodies(iFish)%rbm%mag%b_mutual(nnd, 3))
+                read(fid, pos=cur_pos, iostat=status) VBodies(iFish)%rbm%mag%mutual_moment_local(1:nnd, 1:3)
+                if (status /= 0) call parallel_abort('Cannot read MAGTENSE-EXT-V1 mutual_moment_local')
+                read(fid, iostat=status) VBodies(iFish)%rbm%mag%b_mutual(1:nnd, 1:3)
+                if (status /= 0) call parallel_abort('Cannot read MAGTENSE-EXT-V1 b_mutual')
+                inquire(unit=fid, pos=cur_pos)
+                VBodies(iFish)%rbm%mag%has_mutual = .true.
+                if (i_has_grad == 1) then
+                    arr_bytes = 9_8 * int(nnd, 8) * int(storage, 8)
+                    if (cur_pos - 1_8 + arr_bytes > file_size) call parallel_abort('Incomplete MAGTENSE-EXT-V1 grad_b_mutual')
+                    if (allocated(VBodies(iFish)%rbm%mag%grad_b_mutual)) then
+                        if (size(VBodies(iFish)%rbm%mag%grad_b_mutual, 3) /= nnd) deallocate(VBodies(iFish)%rbm%mag%grad_b_mutual)
+                    endif
+                    if (.not. allocated(VBodies(iFish)%rbm%mag%grad_b_mutual)) &
+                        allocate(VBodies(iFish)%rbm%mag%grad_b_mutual(3, 3, nnd))
+                    read(fid, pos=cur_pos, iostat=status) VBodies(iFish)%rbm%mag%grad_b_mutual(1:3, 1:3, 1:nnd)
+                    if (status /= 0) call parallel_abort('Cannot read MAGTENSE-EXT-V1 grad_b_mutual')
+                    inquire(unit=fid, pos=cur_pos)
+                    VBodies(iFish)%rbm%mag%has_mutual_grad = .true.
+                else
+                    VBodies(iFish)%rbm%mag%has_mutual_grad = .false.
+                    if (allocated(VBodies(iFish)%rbm%mag%grad_b_mutual)) VBodies(iFish)%rbm%mag%grad_b_mutual = 0.d0
+                endif
+            else
+                call clear_mutual_magnetic(VBodies(iFish)%rbm%mag)
+            endif
+        enddo
+    end subroutine Read_magtense_cont_ext
 
 !    !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !    write structure field, tecplot ASCII format
@@ -1161,58 +1360,52 @@ module SolidBody
         if (m_magSensorActive) call write_magnetic_sensors(time)
     end subroutine
 
-    subroutine update_magtense_bodies(t_eval)
+    subroutine assemble_and_solve_magtense_tiles(t_eval, tiles_out, n_rods, n_total, rod_ids, t_starts, t_ends, rod_data, need_scf)
         implicit none
         real(8), intent(in) :: t_eval
-        type :: TileArrayHolder
-            type(MagTile), allocatable :: tiles(:)
-            integer, allocatable :: elem_map(:)
-            real(8), allocatable :: centers(:,:), radii(:)
-        end type TileArrayHolder
-        type(TileArrayHolder), allocatable :: rod_data(:)
-        real(8), allocatable :: h_app_all(:,:), tile_m_global(:,:), b_inter(:,:), grad_b_inter(:,:,:)
-        real(8) :: b_ext(3), h_scale, m_rem, mag_self_stress, mag_ext_stress
-        logical :: need_scf
-        integer :: r, iFish, n_rods, n_total, n_seg, s, t1, t2
+        type(MagTile), allocatable, intent(out) :: tiles_out(:)
+        integer, intent(out) :: n_rods, n_total
+        integer, allocatable, intent(out) :: rod_ids(:), t_starts(:), t_ends(:)
+        type(MagTenseRodWork), allocatable, intent(out) :: rod_data(:)
+        logical, intent(out) :: need_scf
 
-        if (.not. m_magTense%active) return
+        real(8), allocatable :: h_app_all(:,:)
+        real(8) :: b_ext(3), h_scale, m_rem
+        integer :: r, iFish, n_seg, s, t1, t2
+
         n_rods = 0
+        n_total = 0
+        need_scf = .false.
         do iFish = 1, m_nFish
             if (VBodies(iFish)%rbm%circular_section) n_rods = n_rods + 1
         enddo
         if (n_rods == 0) return
 
-        if (allocated(m_magTenseRodIds)) deallocate(m_magTenseRodIds, m_magTenseStart, m_magTenseEnd)
-        allocate(m_magTenseRodIds(n_rods), m_magTenseStart(n_rods), m_magTenseEnd(n_rods), rod_data(n_rods))
-
+        allocate(rod_ids(n_rods), t_starts(n_rods), t_ends(n_rods), rod_data(n_rods))
         m_rem = merge(1.d0, 0.d0, m_magTense%magnet_type == magnetTypeHard)
-        n_total = 0
         r = 0
         do iFish = 1, m_nFish
             if (.not. VBodies(iFish)%rbm%circular_section) cycle
             r = r + 1
-            m_magTenseRodIds(r) = iFish
+            rod_ids(r) = iFish
             call build_rod_magtense_tiles(VBodies(iFish)%rbm%vfife, VBodies(iFish)%rbm%xyzful, &
                 VBodies(iFish)%rbm%triad_nn, m_Lref, m_magTense%n_tiles, m_magTense%tile_type, &
                 m_magTense%magnet_type, m_magTense%mu_r_ea, m_magTense%mu_r_oa, m_rem, &
                 m_magTense%mag_dir, rod_data(r)%tiles, rod_data(r)%elem_map, &
                 rod_data(r)%centers, rod_data(r)%radii)
             n_seg = size(rod_data(r)%tiles)
-            m_magTenseStart(r) = n_total + 1
-            m_magTenseEnd(r) = n_total + n_seg
+            t_starts(r) = n_total + 1
+            t_ends(r) = n_total + n_seg
             n_total = n_total + n_seg
         enddo
-        m_magTenseNumRods = n_rods
-        m_magTenseNumTiles = n_total
 
-        if (allocated(m_magTenseTiles)) deallocate(m_magTenseTiles)
-        allocate(m_magTenseTiles(n_total), h_app_all(n_total, 3))
+        allocate(tiles_out(n_total), h_app_all(n_total, 3))
         h_app_all = 0.d0
         do r = 1, n_rods
-            iFish = m_magTenseRodIds(r)
-            t1 = m_magTenseStart(r)
-            t2 = m_magTenseEnd(r)
-            m_magTenseTiles(t1:t2) = rod_data(r)%tiles
+            iFish = rod_ids(r)
+            t1 = t_starts(r)
+            t2 = t_ends(r)
+            tiles_out(t1:t2) = rod_data(r)%tiles
             n_seg = t2 - t1 + 1
             if (m_magTense%magnet_type == magnetTypeSoftConstPerm) then
                 if (vector_length(VBodies(iFish)%rbm%mag%b_const) > 0.d0 .or. &
@@ -1241,19 +1434,77 @@ module SolidBody
                     abs(m_magTense%mu_r_oa - 1.d0) > 1.d-12)
         if (need_scf) then
             if (m_magTense%interact_mode == 1) then
-                call solve_magtense_system(m_magTenseTiles, n_total, h_app_all, &
+                call solve_magtense_system(tiles_out, n_total, h_app_all, &
                     m_magTense%max_err, m_magTense%max_it)
             else
                 do r = 1, n_rods
-                    t1 = m_magTenseStart(r)
-                    t2 = m_magTenseEnd(r)
-                    call solve_magtense_system(m_magTenseTiles(t1:t2), t2 - t1 + 1, h_app_all(t1:t2,:), &
+                    t1 = t_starts(r)
+                    t2 = t_ends(r)
+                    call solve_magtense_system(tiles_out(t1:t2), t2 - t1 + 1, h_app_all(t1:t2,:), &
                         m_magTense%max_err, m_magTense%max_it)
                 enddo
             endif
         endif
+        deallocate(h_app_all)
+    end subroutine assemble_and_solve_magtense_tiles
+
+    subroutine update_magtense_bodies(t_eval)
+        implicit none
+        real(8), intent(in) :: t_eval
+        type(MagTenseRodWork), allocatable :: rod_data(:)
+        real(8), allocatable :: tile_m_global(:,:), b_inter(:,:), grad_b_inter(:,:,:)
+        real(8), allocatable :: packed_inter(:,:), b_loc(:,:), grad_loc(:,:,:)
+        real(8) :: mag_self_stress, mag_ext_stress
+        logical :: need_scf, do_inter
+        integer :: r, iFish, n_rods, n_total, n_seg, s, t1, t2, j
+        integer :: my_t1, my_t2, loc_t1, loc_t2, s1, s2, n_loc
+
+        if (.not. m_magTense%active) return
+        if (allocated(m_magTenseRodIds)) deallocate(m_magTenseRodIds, m_magTenseStart, m_magTenseEnd)
+        if (allocated(m_magTenseTiles)) deallocate(m_magTenseTiles)
+
+        call assemble_and_solve_magtense_tiles(t_eval, m_magTenseTiles, n_rods, n_total, &
+            m_magTenseRodIds, m_magTenseStart, m_magTenseEnd, rod_data, need_scf)
+        if (n_rods == 0) return
+        m_magTenseNumRods = n_rods
+        m_magTenseNumTiles = n_total
 
         mag_self_stress = m_magTense%mag_self_R * m_denIn * m_Uref**2
+        do_inter = (m_magTense%interact_mode == 1 .and. n_rods > 1 .and. m_magTense%mag_self_R > 0.d0)
+
+        if (do_inter .and. rank_count > 1) then
+            call slab_bounds(n_total, rank_id, my_t1, my_t2)
+            allocate(packed_inter(12, n_total))
+            packed_inter = 0.d0
+            do r = 1, n_rods
+                iFish = m_magTenseRodIds(r)
+                if (VBodies(iFish)%rbm%iBodyModel /= BodyModelVFIFE) cycle
+                t1 = m_magTenseStart(r)
+                t2 = m_magTenseEnd(r)
+                loc_t1 = max(t1, my_t1)
+                loc_t2 = min(t2, my_t2)
+                if (loc_t1 <= loc_t2) then
+                    s1 = loc_t1 - t1 + 1
+                    s2 = loc_t2 - t1 + 1
+                    n_loc = s2 - s1 + 1
+                    allocate(b_loc(n_loc, 3), grad_loc(3, 3, n_loc))
+                    call evaluate_inter_cilia_loads(m_magTenseTiles, n_total, t1, t2, &
+                        rod_data(r)%centers(s1:s2,:), rod_data(r)%radii(s1:s2), m_Lref, &
+                        m_magTense%enable_grad_force, b_loc, grad_loc)
+                    do s = 1, n_loc
+                        packed_inter(1:3, loc_t1 + s - 1) = b_loc(s, 1:3)
+                        if (m_magTense%enable_grad_force) then
+                            do j = 1, 3
+                                packed_inter(4 + (j - 1) * 3 : 6 + (j - 1) * 3, loc_t1 + s - 1) = grad_loc(1:3, j, s)
+                            enddo
+                        endif
+                    enddo
+                    deallocate(b_loc, grad_loc)
+                endif
+            enddo
+            call sum_matrix(packed_inter)
+        endif
+
         do r = 1, n_rods
             iFish = m_magTenseRodIds(r)
             t1 = m_magTenseStart(r)
@@ -1275,12 +1526,23 @@ module SolidBody
                     tile_m_global, rod_data(r)%elem_map)
             endif
 
-            if (m_magTense%interact_mode == 1 .and. n_rods > 1 .and. m_magTense%mag_self_R > 0.d0 .and. &
-                VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
+            if (do_inter .and. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
                 allocate(b_inter(n_seg, 3), grad_b_inter(3, 3, n_seg))
-                call evaluate_inter_cilia_loads(m_magTenseTiles, n_total, t1, t2, &
-                    rod_data(r)%centers, rod_data(r)%radii, m_Lref, &
-                    m_magTense%enable_grad_force, b_inter, grad_b_inter)
+                if (rank_count > 1) then
+                    grad_b_inter = 0.d0
+                    do s = 1, n_seg
+                        b_inter(s, 1:3) = packed_inter(1:3, t1 + s - 1)
+                        if (m_magTense%enable_grad_force) then
+                            do j = 1, 3
+                                grad_b_inter(1:3, j, s) = packed_inter(4 + (j - 1) * 3 : 6 + (j - 1) * 3, t1 + s - 1)
+                            enddo
+                        endif
+                    enddo
+                else
+                    call evaluate_inter_cilia_loads(m_magTenseTiles, n_total, t1, t2, &
+                        rod_data(r)%centers, rod_data(r)%radii, m_Lref, &
+                        m_magTense%enable_grad_force, b_inter, grad_b_inter)
+                endif
                 call VBodies(iFish)%rbm%vfife%set_mutual_magnetic( &
                     VBodies(iFish)%rbm%mag, mag_self_stress, VBodies(iFish)%rbm%triad_nn, &
                     tile_m_global, rod_data(r)%elem_map, b_inter, grad_b_inter, &
@@ -1292,7 +1554,8 @@ module SolidBody
             deallocate(tile_m_global)
         enddo
 
-        deallocate(h_app_all, rod_data)
+        if (allocated(packed_inter)) deallocate(packed_inter)
+        deallocate(rod_data)
         m_magTenseTilesValid = .true.
         m_magTenseNeedsUpdate = .false.
     end subroutine update_magtense_bodies
@@ -1354,11 +1617,36 @@ module SolidBody
         implicit none
         real(8), intent(in) :: time
         real(8) :: b_cur(3), b_diff(3)
-        integer :: s, idfile
+        type(MagTile), allocatable :: sens_tiles(:)
+        type(MagTenseRodWork), allocatable :: rod_data_s(:)
+        integer, allocatable :: rod_ids_s(:), t_starts_s(:), t_ends_s(:)
+        integer :: s, idfile, n_rods_s, n_tiles_s
+        logical :: need_scf_s
         character(len=3) :: snum
 
         if (.not. m_magSensorActive) return
-        if (m_magTense%active .and. m_magSensorMode == 3) call update_magtense_bodies(time)
+        ! Side-effect-free Mode-3 evaluation: never mutate VBodies(:)%rbm%mag or invoke MPI collectives
+        ! here because main.f90 calls write_solid_Information only on rank 0.
+        if (m_magTense%active .and. m_magSensorMode == 3) then
+            call assemble_and_solve_magtense_tiles(time, sens_tiles, n_rods_s, n_tiles_s, &
+                rod_ids_s, t_starts_s, t_ends_s, rod_data_s, need_scf_s)
+            if (n_tiles_s > 0) then
+                do s = 1, m_nMagSensors
+                    call evaluate_magtense_sensor_from_tiles(sens_tiles, n_tiles_s, &
+                        m_Lref, m_magSensorScale, m_magSensorPos(:,s), &
+                        m_magSensorAxes(:,:,s), b_cur)
+                    b_diff = b_cur - m_magSensorBase(:,s)
+                    write(snum, '(I3.3)') s
+                    open(newunit=idfile, file='./DatInfo/MagneticSensor_'//trim(snum)//'.dat', position='append', action='write')
+                    write(idfile, '(7ES22.12)') time / m_Tref, b_cur(1:3), b_diff(1:3)
+                    close(idfile)
+                enddo
+            endif
+            if (allocated(sens_tiles)) deallocate(sens_tiles)
+            if (allocated(rod_ids_s)) deallocate(rod_ids_s, t_starts_s, t_ends_s)
+            if (allocated(rod_data_s)) deallocate(rod_data_s)
+            return
+        endif
         do s = 1, m_nMagSensors
             call evaluate_all_rods_sensor(s, b_cur)
             b_diff = b_cur - m_magSensorBase(:,s)
@@ -1435,19 +1723,25 @@ module SolidBody
         close(idfile)
     end subroutine write_magnetic_dipoles
 
-    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+    subroutine FSInteraction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force,global_nx,first_x)
         implicit none
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
         integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
+        integer,intent(in),optional:: global_nx,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
-        integer :: i,iFish
+        integer :: i,iFish,gnx,fx
+        gnx = xDim
+        if (present(global_nx)) gnx = global_nx
+        fx = 1
+        if (present(first_x)) fx = first_x
         do i = 1,bodies(0)
             iFish = bodies(i)
             call VBodies(iFish)%UpdatePosVelArea()
         enddo
-        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+        call calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force, &
+                                         global_nx=gnx,first_x=fx)
     end subroutine
 
     subroutine PlateUpdatePosVelArea_(this)
@@ -1766,6 +2060,13 @@ module SolidBody
             this%v_Ew(9:12,iEL) = rz
         enddo
         !$OMP END PARALLEL DO
+        if (this%v_nelmts > 0) then
+            this%ix_min = int(minval(this%v_Ei(1:4, 1:this%v_nelmts)))
+            this%ix_max = int(maxval(this%v_Ei(1:4, 1:this%v_nelmts)))
+        else
+            this%ix_min = 1
+            this%ix_max = 0
+        endif
 
         contains
         ! return the array(index) <= x < array(index+1)
@@ -1830,27 +2131,68 @@ module SolidBody
         END SUBROUTINE trimedindex
     end subroutine UpdateElmtInterp_
 
-    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force)
+    subroutine interpolate_markers_velocity(this,xDim,yDim,zDim,first_x,uuu,interpolated)
+        implicit none
+        class(VirtualBody), intent(in) :: this
+        integer, intent(in) :: xDim,yDim,zDim,first_x
+        real(8), intent(in) :: uuu(zDim,yDim,xDim,1:3)
+        real(8), intent(out) :: interpolated(3,this%v_nelmts)
+        integer :: ix(-1:2),jy(-1:2),kz(-1:2),iEL,x,y,z
+        real(8) :: rx(-1:2),ry(-1:2),rz(-1:2),vel(3)
+        interpolated = 0.d0
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(iEL,x,y,z,rx,ry,rz,ix,jy,kz,vel)
+            do iEL = 1, this%v_nelmts
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                vel = 0.d0
+                do x = -1, 2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y = -1, 2
+                        do z = -1, 2
+                            vel = vel + uuu(kz(z),jy(y),ix(x),1:3) * (rx(x)*ry(y)*rz(z))
+                        enddo
+                    enddo
+                enddo
+                interpolated(:,iEL) = vel
+            enddo
+            !$OMP END PARALLEL DO
+        endif
+        call sum_matrix(interpolated)
+    end subroutine interpolate_markers_velocity
+
+    SUBROUTINE calculate_interaction_force(bodies,dt,dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions,uuu,force,global_nx,first_x)
         ! calculate elements interaction force using IB method
         IMPLICIT NONE
         integer,intent(in):: bodies(0:m_nFish)
         real(8),intent(in):: dt,dh,xmin,ymin,zmin
         integer,intent(in):: xDim,yDim,zDim,boundaryConditions(6)
+        integer,intent(in),optional:: global_nx,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !================================
-        integer:: iFish, i, marker
+        integer:: iFish, i, marker, gnx, fx
         integer:: iterLBM
         real(8):: dmaxLBM,dsum
-        real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip
+        real(8)::tol,ntol,initial_slip,final_slip,max_slip,slip,dmax_sync(1)
+        real(8),allocatable:: u_interp(:,:)
+        gnx = xDim
+        if (present(global_nx)) gnx = global_nx
+        fx = 1
+        if (present(first_x)) fx = first_x
         ! update virtual body shape and velocity
         do i = 1, bodies(0)
             iFish = bodies(i)
             if (VBodies(iFish)%v_move == 1 .or. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE .or. VBodies(iFish)%count_Interp == 0) then
                 if (VBodies(iFish)%v_type == BodyTypeCylinder) then
-                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,boundaryConditions)
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,gnx,yDim,zDim,boundaryConditions)
                 else
-                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,xDim,yDim,zDim,m_boundaryConditions)
+                    call VBodies(iFish)%UpdateElmtInterp(dh,xmin,ymin,zmin,gnx,yDim,zDim,m_boundaryConditions)
                 endif
                 VBodies(iFish)%count_Interp = 1
             endif
@@ -1866,11 +2208,14 @@ module SolidBody
                 dsum=0.0d0
                 do i = 1, bodies(0)
                     iFish = bodies(i)
-                    call VBodies(iFish)%PenaltyForce(dt,dh,xDim,yDim,zDim,tol,ntol,uuu)
+                    call VBodies(iFish)%PenaltyForce(dt,dh,xDim,yDim,zDim,fx,tol,ntol,uuu)
                     dmaxLBM = dmaxLBM + tol
                     dsum = dsum + ntol
                 enddo
                 dmaxLBM=dmaxLBM/(dsum * m_Uref)
+                dmax_sync(1) = dmaxLBM
+                call max_values(dmax_sync)
+                dmaxLBM = dmax_sync(1)
                 iterLBM=iterLBM+1
                 if (iterLBM == 1) initial_slip = dmaxLBM
             enddo
@@ -1883,18 +2228,21 @@ module SolidBody
         enddo
         do i = 1, bodies(0)
             iFish = bodies(i)
-            call VBodies(iFish)%FluidVolumeForce(dh,xDim,yDim,zDim,force)
+            call VBodies(iFish)%FluidVolumeForce(dh,xDim,yDim,zDim,fx,force)
             if (VBodies(iFish)%v_type == BodyTypeCylinder) then
+                allocate(u_interp(3, VBodies(iFish)%v_nelmts))
+                call interpolate_markers_velocity(VBodies(iFish), xDim, yDim, zDim, fx, uuu, u_interp)
                 final_slip = 0.d0
                 max_slip = 0.d0
                 !$OMP PARALLEL DO PRIVATE(slip) REDUCTION(+:final_slip) REDUCTION(MAX:max_slip)
                 do marker = 1, VBodies(iFish)%v_nelmts
-                    slip = sum(abs(marker_slip(VBodies(iFish),marker,uuu)))/m_Uref
+                    slip = sum(abs(VBodies(iFish)%v_Evel(:,marker) - u_interp(:,marker))) / m_Uref
                     final_slip = final_slip + slip
                     max_slip = max(max_slip,slip)
                 enddo
                 !$OMP END PARALLEL DO
-                write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
+                deallocate(u_interp)
+                if (is_root) write(*,'(A,I0,A,I0,A,3(1X,ES12.4))') 'Cylinder IBM body ',iFish,', iterations ',iterLBM, &
                     ', block initial / body final mean / body final max slip:',initial_slip, &
                     final_slip/dble(VBodies(iFish)%v_nelmts),max_slip
                 if (VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) call VBodies(iFish)%PrepareSubstepImpedance(iterLBM)
@@ -1902,12 +2250,12 @@ module SolidBody
         enddo
     END SUBROUTINE
 
-    SUBROUTINE FluidVolumeForce_(this,dh,xDim,yDim,zDim,force)
+    SUBROUTINE FluidVolumeForce_(this,dh,xDim,yDim,zDim,first_x,force)
         USE, INTRINSIC :: IEEE_ARITHMETIC
         IMPLICIT NONE
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout)::force(zDim,yDim,xDim,1:3)
         !==================================================================================================
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
@@ -1919,7 +2267,7 @@ module SolidBody
         invh3 = (1.d0/dh)**3
         ! compute the velocity of IB nodes at element center
         do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL)
+            ix = this%v_Ei(1:4,iEL) - first_x + 1
             jy = this%v_Ei(5:8,iEL)
             kz = this%v_Ei(9:12,iEL)
             rx = this%v_Ew(1:4,iEL)
@@ -1935,7 +2283,9 @@ module SolidBody
                 this%rbm%extful(i2,1:3) = this%rbm%extful(i2,1:3) + 0.5d0 * forceElemTemp
             endif
             forceElemTemp(1:3) = forceElemTemp(1:3) * invh3
+            if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
             do x=-1,2
+                if (ix(x) < 1 .or. ix(x) > xDim) cycle
                 do y=-1,2
                     do z=-1,2
                         forceTemp(1:3) = -forceElemTemp(1:3)*rx(x)*ry(y)*rz(z)
@@ -1971,11 +2321,11 @@ module SolidBody
         slip = this%v_Evel(:,iEL)-slip
     end function marker_slip
 
-    SUBROUTINE PenaltyForce_(this,dt,dh,xDim,yDim,zDim,tolerance,ntolsum,uuu)
+    SUBROUTINE PenaltyForce_(this,dt,dh,xDim,yDim,zDim,first_x,tolerance,ntolsum,uuu)
         USE, INTRINSIC :: IEEE_ARITHMETIC
         IMPLICIT NONE
         real(8),intent(in):: dt,dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout)::uuu(zDim,yDim,xDim,1:3)
         class(VirtualBody), intent(inout) :: this
         real(8),intent(out)::tolerance, ntolsum
@@ -1983,49 +2333,48 @@ module SolidBody
         integer:: ix(-1:2),jy(-1:2),kz(-1:2)
         real(8):: rx(-1:2),ry(-1:2),rz(-1:2),forcetemp(1:3)
         real(8):: velElemIB(3),forceElemTemp(this%v_nelmts,3),invh3
+        real(8):: interpolated(3,this%v_nelmts),slip_l1(this%v_nelmts)
         !======================================================
         integer:: x,y,z,iEL
         !======================================================
         invh3 = 0.5d0*dt*(1.d0/dh)**3/m_denIn
-        tolerance = 0.d0
         ntolsum = dble(this%v_nelmts)
         ! compute the velocity of IB nodes at element center
-        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp) reduction(+:tolerance)
+        call interpolate_markers_velocity(this,xDim,yDim,zDim,first_x,uuu,interpolated)
+        !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(velElemIB,forceTemp)
         do  iEL=1,this%v_nelmts
-            velElemIB = marker_slip(this,iEL,uuu)
+            velElemIB = this%v_Evel(1:3,iEL) - interpolated(1:3,iEL)
             forceTemp(1:3) = velElemIB(1:3)*this%v_Ea(iEL)
-            !if ((.not. IEEE_IS_FINITE(forceTemp(1))) .or. (.not. IEEE_IS_FINITE(forceTemp(2))) .or. (.not. IEEE_IS_FINITE(forceTemp(3)))) then
-            !    write(*, *) 'Nan found in forceElemTemp', forceTemp
-            !    write(*, *) 'Nan found at (ix, jy, kz)', ix(0), jy(0), kz(0)
-            !    stop
-            !endif
-            tolerance = tolerance + dabs(velElemIB(1)) + dabs(velElemIB(2)) + dabs(velElemIB(3))
+            slip_l1(iEL) = dabs(velElemIB(1)) + dabs(velElemIB(2)) + dabs(velElemIB(3))
             this%v_Eforce(1:3,iEL) = this%v_Eforce(1:3,iEL) + forceTemp
             forceElemTemp(iEL,1:3) = forceTemp * invh3
         enddo
         !$OMP END PARALLEL DO
+        tolerance = sum(slip_l1)
         if (.not. IEEE_IS_FINITE(tolerance)) then
-            write(*, *) 'Nan found in PenaltyForce'
-            if (this%v_type == BodyTypeCylinder) error stop 'Nonfinite cylinder IBM slip'
-            stop
+            call parallel_abort('NaN found in PenaltyForce')
         endif
 
         ! correct velocity
-        do  iEL=1,this%v_nelmts
-            ix = this%v_Ei(1:4,iEL)
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            do x=-1,2
-                do y=-1,2
-                    do z=-1,2
-                        uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - forceElemTemp(iEL,1:3)*rx(x)*ry(y)*rz(z)
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            do  iEL=1,this%v_nelmts
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                do x=-1,2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y=-1,2
+                        do z=-1,2
+                            uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - forceElemTemp(iEL,1:3)*rx(x)*ry(y)*rz(z)
+                        enddo
                     enddo
                 enddo
             enddo
-        enddo
+        endif
     END SUBROUTINE PenaltyForce_
 
     subroutine PlateBuild_(this)
@@ -2160,25 +2509,28 @@ module SolidBody
         this%last_imp_coeff = coeff
     end subroutine PrepareSubstepImpedance_
 
-    subroutine SyncSubstepImpedanceForce(bodies,dt,dh,xDim,yDim,zDim,uuu,force)
+    subroutine SyncSubstepImpedanceForce(bodies,dt,dh,xDim,yDim,zDim,uuu,force,first_x)
         implicit none
         integer,intent(in):: bodies(0:m_nFish),xDim,yDim,zDim
+        integer,intent(in),optional:: first_x
         real(8),intent(in):: dt,dh
         real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
-        integer:: i,iFish
+        integer:: i,iFish,fx
+        fx = 1
+        if (present(first_x)) fx = first_x
         do i = 1, bodies(0)
             iFish = bodies(i)
             if (VBodies(iFish)%v_type == BodyTypeCylinder .and. VBodies(iFish)%rbm%iBodyModel == BodyModelVFIFE) then
-                call VBodies(iFish)%ApplySubstepImpedanceSync(dt,dh,xDim,yDim,zDim,uuu,force)
+                call VBodies(iFish)%ApplySubstepImpedanceSync(dt,dh,xDim,yDim,zDim,fx,uuu,force)
             endif
         enddo
     end subroutine SyncSubstepImpedanceForce
 
-    subroutine ApplySubstepImpedanceSync_(this,dt,dh,xDim,yDim,zDim,uuu,force)
+    subroutine ApplySubstepImpedanceSync_(this,dt,dh,xDim,yDim,zDim,first_x,uuu,force)
         implicit none
         class(VirtualBody), intent(inout) :: this
         real(8),intent(in):: dt,dh
-        integer,intent(in):: xDim,yDim,zDim
+        integer,intent(in):: xDim,yDim,zDim,first_x
         real(8),intent(inout):: uuu(zDim,yDim,xDim,1:3), force(zDim,yDim,xDim,1:3)
         real(8) :: vel_mean(this%rbm%nND,6), load_mean(this%rbm%nND,6), dv(this%rbm%nND,6)
         real(8) :: dnr(3,this%rbm%nND), df_marker(3,this%v_nelmts)
@@ -2234,24 +2586,28 @@ module SolidBody
         !$OMP END PARALLEL DO
         invh3_u = 0.5d0 * dt * (1.d0/dh)**3 / m_denIn
         invh3_f = (1.d0/dh)**3
-        do iEL = 1, this%v_nelmts
-            if (this%marker_node(iEL) == 1) cycle
-            ix = this%v_Ei(1:4,iEL)
-            jy = this%v_Ei(5:8,iEL)
-            kz = this%v_Ei(9:12,iEL)
-            rx = this%v_Ew(1:4,iEL)
-            ry = this%v_Ew(5:8,iEL)
-            rz = this%v_Ew(9:12,iEL)
-            do x = -1, 2
-                do y = -1, 2
-                    do z = -1, 2
-                        w = rx(x)*ry(y)*rz(z)
-                        uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_u)*w
-                        force(kz(z),jy(y),ix(x),1:3) = force(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_f)*w
+        if (this%ix_max >= first_x .and. this%ix_min <= first_x + xDim - 1) then
+            do iEL = 1, this%v_nelmts
+                if (this%marker_node(iEL) == 1) cycle
+                ix = this%v_Ei(1:4,iEL) - first_x + 1
+                if (maxval(ix) < 1 .or. minval(ix) > xDim) cycle
+                jy = this%v_Ei(5:8,iEL)
+                kz = this%v_Ei(9:12,iEL)
+                rx = this%v_Ew(1:4,iEL)
+                ry = this%v_Ew(5:8,iEL)
+                rz = this%v_Ew(9:12,iEL)
+                do x = -1, 2
+                    if (ix(x) < 1 .or. ix(x) > xDim) cycle
+                    do y = -1, 2
+                        do z = -1, 2
+                            w = rx(x)*ry(y)*rz(z)
+                            uuu(kz(z),jy(y),ix(x),1:3) = uuu(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_u)*w
+                            force(kz(z),jy(y),ix(x),1:3) = force(kz(z),jy(y),ix(x),1:3) - (df_marker(1:3,iEL)*invh3_f)*w
+                        enddo
                     enddo
                 enddo
             enddo
-        enddo
+        endif
         this%rbm%substep_imp%active = .false.
         this%rbm%substep_imp%time_accum = 0.d0
     end subroutine ApplySubstepImpedanceSync_

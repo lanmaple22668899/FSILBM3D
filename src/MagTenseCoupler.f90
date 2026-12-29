@@ -461,7 +461,9 @@ contains
         real(8) :: delta_s, inv_2d_phys
         integer :: n_seg, n_eval, s, base, j
 
-        n_seg = t_end - t_start + 1
+        n_seg = size(tile_centers, 1)
+        if (size(tile_radii) < n_seg .or. size(b_inter, 1) < n_seg .or. size(grad_b_inter, 3) < n_seg) &
+            error stop 'Buffer size mismatch in evaluate_inter_cilia_loads'
         if (enable_grad) then
             n_eval = 7 * n_seg
         else
@@ -504,6 +506,8 @@ contains
                 b_inter(s,:) = h_out(s,:)
             endif
         enddo
+        where (b_inter == 0.d0) b_inter = 0.d0
+        where (grad_b_inter == 0.d0) grad_b_inter = 0.d0
 
         deallocate(pts, h_out)
     end subroutine evaluate_inter_cilia_loads

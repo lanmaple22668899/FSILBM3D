@@ -3,6 +3,7 @@
 ## Table of contents
 
   * [Installation](#installation)
+  * [MPI and OpenMP](#mpi-and-openmp)
   * [Run solver](#run-solver)
   * [Circular VFIFE cantilever](#circular-vfife-cantilever)
   * [Input file description](#input-file-description)
@@ -39,6 +40,69 @@ to
 
 ```
 CMP = gcc# intel,gcc
+```
+
+## MPI and OpenMP
+
+Build the distributed MPI executable using an MPI installation whose Fortran
+wrapper uses the compiler selected by `CMP`:
+
+```sh
+make -j MPI=1 CMP=gfortran
+```
+
+The executable is `FSILBM3D_mpi`. Build artifacts are isolated under
+`build-<CMP>-mpi<MPI>[-<BUILD>]` (with MagTense vendor objects and modules under
+`build-<CMP>-mpi<MPI>[-<BUILD>]/magtense`), so OpenMP (`FSILBM3D`), standalone
+solid (`solid_driver`), and MPI (`FSILBM3D_mpi`) builds do not clobber one
+another. Use `BUILD=debug` for GNU runtime checks
+(`-ffpe-trap=invalid,zero -fbounds-check`), or override `MPIFC` to select a
+custom wrapper. Run from a case directory:
+
+```sh
+mpirun -np 2 /path/to/FSILBM3D_mpi
+```
+
+- **Domain decomposition.** `npsize` in `Parallel` is the number of OpenMP
+  threads **per MPI rank**. Each fluid block (including nested refinement blocks)
+  is partitioned into contiguous `x` slabs. Every slab must contain at least
+  `npsize` `x` planes; slabs touching a physical `x` boundary also need enough
+  planes for their extrapolation or WALE/Vreman stencil. MRT-Smagorinsky (model
+  16) uses local non-equilibrium populations and does not require a velocity halo.
+- **IBM, magnetic cilia, and MagTense coupling.** Every rank advances the
+  identical deterministic circular VFIFE beam state and external magnetic
+  torque. During IBM coupling, ranks use `global_BndConds` and `global_nx` so
+  stencils remain identical across splits, reduce marker velocity interpolation
+  via `MPI_Allreduce`, and apply velocity corrections, fluid volume force
+  spreading, and `SyncSubstepImpedanceForce` updates strictly on owned `x`
+  planes. When `MagTense` is enabled with `interact_mode = 1`, inter-cilia
+  field and Kelvin-gradient evaluations (`evaluate_inter_cilia_loads`) are
+  partitioned across MPI ranks and reduced in a single batched `MPI_Allreduce`.
+  `MagneticSensor` Mode `3` output on rank 0 evaluates read-only tile states
+  without mutating structural loads or calling MPI collectives.
+- **Output and restart.** Rank 0 gathers one field per block at a time to write
+  `DatFlow/` (without `fork()`), writes all solid, `MagneticSensor_XXX.dat`, and
+  `DatMag/MagDipoles_*.dat` files, and prints summary diagnostics. Checkpoints
+  store the full global block geometry plus circular-rod state, followed by a
+  backward-compatible `FLUID-EXT-V1` trailer (`tau_all` for every block,
+  `uuu_ave` when `outputtype >= 2`, and `start_ave`) and an optional
+  `MAGTENSE-EXT-V1` trailer (`m_magTenseStepCount`, cached tile magnetizations,
+  and per-rod mutual magnetic loads for exact mid-stride restarts when
+  `update_stride > 1`). Whenever the checkpoint matches the active block layout,
+  both single-rank (`FSILBM3D` / `np=1`) and multi-rank (`np>1`) runs read their
+  local slabs directly by byte offset, making multi-level LES and MagTense
+  restarts exact across arbitrary rank counts (`1 <-> N` and `MPI <-> OpenMP`).
+  Older checkpoints without either trailer remain supported by reconstructing
+  LES `tau_all` and recomputing MagTense state on the first step. Single-rank
+  runs still fall back to trilinear interpolation when restarting onto a
+  different grid layout.
+
+To run the MPI verification suite (comparing `MPI=0` vs `np=1,2,3`, variable-rank
+checkpoint restarts, 2-level nested refinement, WALE/halfway walls, legacy
+checkpoints, and 2-cilia MagTense Mode-3 mid-stride nested restarts):
+
+```sh
+make test-mpi
 ```
 
 ## Circular VFIFE cantilever
